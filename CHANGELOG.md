@@ -15,7 +15,8 @@ authorized release.
   crash or restart. Restoring re-runs analysis and the existing preflight; it
   never copies audio or publishes a catalogue batch by itself.
 - Journals are atomic, bounded, user-private (`0700`/`0600` on Unix), expire
-  after seven days, and contain no audio contents.
+  after seven days (expired journals for every library are swept when Import
+  opens), and contain no audio contents.
 - Recovery applies only fields that differ, so untouched metadata keeps its
   original filename/folder provenance instead of appearing manually edited.
 - Missing sources and attachments are reported without failing recovery.

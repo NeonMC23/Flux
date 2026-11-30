@@ -4942,6 +4942,7 @@ impl FluxReady {
         let Some(dir) = self.import_draft_dir.clone() else {
             return;
         };
+        flux_app::import_draft::cleanup_expired_drafts_in(&dir);
         let loaded = flux_app::import_draft::load_draft_in(&dir, &root);
         let Some(manager) = self.import_manager.as_mut() else {
             return;

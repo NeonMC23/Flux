@@ -627,6 +627,40 @@ pub fn clear_draft_in(dir: &Path, library_root: &Path) {
     let _ = std::fs::remove_file(draft_path_in(dir, library_root));
 }
 
+/// Removes expired journals for every library in `dir`.
+///
+/// Expiry here is based on the file modification time so it can sweep journals
+/// belonging to libraries that are not open, without parsing their contents.
+/// Only regular `.json` files are considered; unrelated files and links are
+/// left alone. Best effort: an unreadable directory or entry is ignored.
+pub fn cleanup_expired_drafts_in(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let expired = now
+            .duration_since(modified)
+            .is_ok_and(|age| age.as_secs() > IMPORT_DRAFT_TTL_SECS);
+        if expired {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn restrict_directory(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -783,6 +817,35 @@ mod tests {
         save_draft_in(&drafts, &draft).expect("save expired");
         assert!(load_draft_in(&drafts, &root).expect("load").is_none());
         assert!(!draft_path_in(&drafts, &root).exists());
+    }
+
+    #[test]
+    fn cleanup_sweeps_expired_journals_but_keeps_current_and_unrelated_files() {
+        use std::time::Duration;
+
+        let dir = TempDir::new("import-draft-cleanup");
+        let root = dir.path().join("Library");
+        let drafts = dir.path().join("drafts");
+        let expired = save_draft_in(&drafts, &sample_draft(&root)).expect("save expired");
+        std::fs::File::options()
+            .write(true)
+            .open(&expired)
+            .expect("open expired")
+            .set_modified(
+                SystemTime::now()
+                    .checked_sub(Duration::from_secs(IMPORT_DRAFT_TTL_SECS + 5))
+                    .expect("old time"),
+            )
+            .expect("set mtime");
+        let fresh_root = dir.path().join("Fresh");
+        let fresh = save_draft_in(&drafts, &sample_draft(&fresh_root)).expect("save fresh");
+        let unrelated = drafts.join("notes.txt");
+        std::fs::write(&unrelated, b"keep me").expect("unrelated");
+
+        cleanup_expired_drafts_in(&drafts);
+        assert!(!expired.exists(), "expired journal was swept");
+        assert!(fresh.exists(), "current journal was kept");
+        assert!(unrelated.exists(), "unrelated files are untouched");
     }
 
     #[test]

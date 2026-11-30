@@ -109,8 +109,8 @@ pub use import::{
 pub use import_draft::{
     IMPORT_DRAFT_MAX_BYTES, IMPORT_DRAFT_TTL_SECS, IMPORT_DRAFT_VERSION, ImportDraft,
     ImportDraftCandidate, ImportDraftCredit, ImportDraftError, ImportDraftRestoreReport,
-    ImportDraftTargetAlbum, clear_draft_in, default_draft_dir, draft_path_in, load_draft_in,
-    save_draft_in,
+    ImportDraftTargetAlbum, cleanup_expired_drafts_in, clear_draft_in, default_draft_dir,
+    draft_path_in, load_draft_in, save_draft_in,
 };
 
 pub use crate::lyrics::{LyricLine, LyricsDocument, LyricsError, LyricsKind, SyncLyricLine};

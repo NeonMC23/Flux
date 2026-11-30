@@ -71,7 +71,9 @@ under another library's name is rejected instead of being offered.
 - Journals are capped at 8 MiB. Larger or non-regular files are rejected as
   corrupt and left in place.
 - Journals expire after seven days; an expired journal is removed when
-  discovered.
+  discovered. Opening Import also sweeps expired `.json` journals for libraries
+  that are not currently open, using file modification time so contents do not
+  need to be parsed. Unrelated files and links are left alone.
 - Journal contents are paths and user-entered metadata only. No audio file
   contents are copied into the journal.
 
