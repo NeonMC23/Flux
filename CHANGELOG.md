@@ -4,6 +4,31 @@ All notable changes to Flux are documented here. Flux uses semantic versioning
 for release artifacts while the workspace remains at `0.1.0` until the first
 authorized release.
 
+## Unreleased — M32 crash-safe import draft recovery
+
+### Import reliability
+
+- Added a versioned per-library import journal storing accumulated sources,
+  reviewed metadata, stable Artist/Album decisions, credits, participants,
+  artwork and lyrics attachments, duplicate decisions and bulk checks.
+- The Import Source step now offers **Restore draft** / **Discard** after a
+  crash or restart. Restoring re-runs analysis and the existing preflight; it
+  never copies audio or publishes a catalogue batch by itself.
+- Journals are atomic, bounded, user-private (`0700`/`0600` on Unix), expire
+  after seven days, and contain no audio contents.
+- Recovery applies only fields that differ, so untouched metadata keeps its
+  original filename/folder provenance instead of appearing manually edited.
+- Missing sources and attachments are reported without failing recovery.
+- A clean or partial publication, Reset and Cancel remove the journal; an
+  all-failed commit keeps it for retry. Completed journals are never recreated
+  by a later UI tick.
+- Corrupt, newer and wrong-library journals are reported and preserved.
+
+### Documentation
+
+- Added `docs/m32-import-draft-recovery.md` with the journal model, save/clear
+  semantics, corruption handling, tests and known limitations.
+
 ## Unreleased — M31 import reliability, personalization and audio-reactive UI
 
 ### Import reliability

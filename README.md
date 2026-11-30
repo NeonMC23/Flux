@@ -81,6 +81,16 @@ bounded waveform tap. Playlist collection cards, deterministic artwork
 compositions and detail duration/artwork were added. Details and limitations are
 in [`docs/m31-transformation.md`](docs/m31-transformation.md).
 
+M32 adds crash-safe import draft recovery. A versioned, user-private journal
+records accumulated sources, reviewed metadata, stable Artist/Album decisions,
+credits, participants, artwork and lyrics attachments, duplicate decisions and
+bulk checks. After a crash or restart, the Import Source step offers the draft
+for explicit restoration; analysis and preflight run again against the current
+library, and nothing is published by recovery itself. Journals are per-library,
+bounded, atomic, expire after seven days, and are removed by a successful or
+partial publication or an explicit discard. Details are in
+[`docs/m32-import-draft-recovery.md`](docs/m32-import-draft-recovery.md).
+
 Canonical schema 2 gives every Album an explicit ordered participant set in
 addition to its physical owner. Participation is independent of Track credits;
 collaborative releases are one Album entity with one cover, order and audio set,
@@ -128,7 +138,7 @@ selects or writes those backends.
 | `flux-app` | library | The shared application controller: owns the canonical library, playback model, engine, volume and queue persistence; implements canonical create/open/switch, filename-only import inference, enriched import review, duplicate decisions, copy-only publication, artist/album/track edits, owned/participating/credited relationships, playlist management, lyrics parsing/editing/import/export APIs, playlists/ratings/lyrics persistence, and the canonical migration workflow. Both front-ends use this one controller. |
 | `flux-providers` | library | Data-only provider descriptors and capability vocabulary for future legally supported streaming integrations. Nothing networked exists yet. |
 | `flux-platform` | library | OS integration: per-user data/config directory resolution and dependency-free native audio/image file and folder pickers for Linux/XDG, macOS, and Windows (standard library plus the platform's own dialog commands). Dialog output preserves spaces and Unix non-UTF-8 path bytes; Windows PowerShell output is forced to UTF-8. |
-| `flux-gui` | binary `flux` | Native [Iced](https://iced.rs) daemon application over the canonical controller: Home-first responsive shell, shared design tokens, persisted Track/Artist/Album list-or-grid modes with continuous incremental loading, a search-first Tracks toolbar, deterministic effective artwork inheritance, draft-preserving multi-source Import Manager hosted in a full native window with stable Artist/Album selection and creation, preflight/retry recovery, collaborative Albums, bulk organization and progress/cancel, centralized Flux/Midnight/Slate/Wine surface themes with curated or custom accents, Wave/Ambient Orbs/Pixel Wave audio-reactive visualizers, persistent playlist artwork cards, canonical library setup with native folder selection and a compact collapsible audio-device selector, custom 80–140% display scale, dedicated Artist profile cards and Album detail/discography pages, shared Track rows in detail views, metadata/relationship/artwork editing, reviewed track move/audio replacement, active/pending queue presentation that preserves playback on pending clear, frozen paused oscilloscope, lyrics library/editor/karaoke, dashboard/smart-collection cards, anchored contextual menus, reduced-motion-aware transitions, and the real-time oscilloscope. |
+| `flux-gui` | binary `flux` | Native [Iced](https://iced.rs) daemon application over the canonical controller: Home-first responsive shell, shared design tokens, persisted Track/Artist/Album list-or-grid modes with continuous incremental loading, a search-first Tracks toolbar, deterministic effective artwork inheritance, draft-preserving multi-source Import Manager hosted in a full native window with stable Artist/Album selection and creation, preflight/retry recovery, crash-safe per-library import draft journals, collaborative Albums, bulk organization and progress/cancel, centralized Flux/Midnight/Slate/Wine surface themes with curated or custom accents, Wave/Ambient Orbs/Pixel Wave audio-reactive visualizers, persistent playlist artwork cards, canonical library setup with native folder selection and a compact collapsible audio-device selector, custom 80–140% display scale, dedicated Artist profile cards and Album detail/discography pages, shared Track rows in detail views, metadata/relationship/artwork editing, reviewed track move/audio replacement, active/pending queue presentation that preserves playback on pending clear, frozen paused oscilloscope, lyrics library/editor/karaoke, dashboard/smart-collection cards, anchored contextual menus, reduced-motion-aware transitions, and the real-time oscilloscope. |
 | `flux-tui` | binary `flux-tui` | Complete keyboard-first terminal player (crossterm): persistent destination sidebar on wide terminals, one primary playback timeline, Home/Artists/Albums/Tracks/Playlists/Collections/Lyrics/Settings destinations, structured metadata forms, canonical create/open/migration, review-first import, playlist and queue management, ratings/favorites/history, lyrics reader with follow, audio-device settings, five persisted layout presets, and a real waveform/bars/pulse visualizer over the shared Controller. Genuine GUI-only review workflows are documented in `docs/m16-tui-parity.md`. |
 
 Dependency direction: `flux-gui → flux-app + flux-core + flux-platform + iced`,
@@ -221,7 +231,12 @@ cargo run -p flux-tui --features cpal -- ~/Music # optional folder opens import 
   window: native file or folder picker, Flux Browser, drag-and-drop,
   name-inferred review, duplicate decisions, and real progress/cancel. The
   workflow is split into Source, Analyze, Organize, Review and Import steps;
-  navigating back preserves the plan and decisions. Final
+  navigating back preserves the plan and decisions. The reviewed draft is also
+  journaled per library under the user configuration directory, so after a
+  crash or restart the Source step offers **Restore draft** or **Discard**.
+  Restoring re-runs analysis and preflight against the current library; it
+  never publishes by itself. A clean or partial publication, Reset and Cancel
+  remove the journal, while an all-failed commit keeps it. Final
   result rows retain per-item failure details; Flux Browser warns when entries
   vanish or symbolic links are skipped instead of silently omitting them. Artist, Album
   and Track image editors preview a chosen replacement before assignment, and

@@ -97,6 +97,7 @@ use flux_library::{
 };
 
 pub mod import;
+pub mod import_draft;
 pub mod lyrics;
 
 pub use import::{
@@ -104,6 +105,12 @@ pub use import::{
     ImportCredit, ImportDecision, ImportItemState, ImportPlan, ImportProgress, ImportRequest,
     ImportStage, ImportStorage, MetadataProvenance, MetadataSource, PreparedImport,
     PreparedImportItem, apply_import_plan, prepare_import_files, prepare_import_plan,
+};
+pub use import_draft::{
+    IMPORT_DRAFT_MAX_BYTES, IMPORT_DRAFT_TTL_SECS, IMPORT_DRAFT_VERSION, ImportDraft,
+    ImportDraftCandidate, ImportDraftCredit, ImportDraftError, ImportDraftRestoreReport,
+    ImportDraftTargetAlbum, clear_draft_in, default_draft_dir, draft_path_in, load_draft_in,
+    save_draft_in,
 };
 
 pub use crate::lyrics::{LyricLine, LyricsDocument, LyricsError, LyricsKind, SyncLyricLine};

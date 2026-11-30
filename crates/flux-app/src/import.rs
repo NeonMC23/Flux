@@ -631,6 +631,22 @@ impl ImportCandidate {
         true
     }
 
+    /// Replaces the ordered credits and the physical-owner index.
+    ///
+    /// Used by draft recovery to reapply a reviewed credit list exactly. An
+    /// empty list is rejected so a candidate can never lose its required owner;
+    /// the index is clamped to the last credit.
+    pub fn set_credits(&mut self, credits: Vec<ImportCredit>, owner_index: usize) -> bool {
+        if credits.is_empty() {
+            return false;
+        }
+        self.credits = credits;
+        self.owner_index = owner_index.min(self.credits.len() - 1);
+        self.sync_owner_fields();
+        self.provenance.artist = MetadataSource::Manual;
+        true
+    }
+
     /// Updates the credit at `index` to an existing stable artist.
     pub fn set_credit_artist(&mut self, index: usize, artist_id: ArtistId, name: String) {
         if let Some(credit) = self.credits.get_mut(index) {
@@ -3599,6 +3615,7 @@ pub fn apply_import_plan(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
@@ -5700,6 +5717,106 @@ mod tests {
             .map(|(_, track)| track.title().to_owned())
             .collect::<Vec<_>>();
         assert!(all_titles.contains(&"Individual Title".to_owned()));
+        controller.shutdown();
+    }
+
+    #[test]
+    fn import_draft_capture_and_restore_preserves_reviewed_identity_and_decisions() {
+        let dir = TempDir::new("import-draft-apply");
+        let root = dir.path().join("library");
+        let (mut controller, _control) = portable_controller(&root);
+        let first_artist = controller.create_artist("Owner").expect("artist");
+        let second_artist = controller.create_artist("Featured").expect("artist");
+        let source = wav(&dir.path().join("source"), "01 Song.wav", 4_410, 0.2);
+        let (mut original, _progress, _cancel) =
+            plan(&controller, vec![source.clone()], true, ImportStorage::Copy);
+        assert_eq!(original.candidates.len(), 1);
+        {
+            let candidate = &mut original.candidates[0];
+            candidate.set_title("Reviewed Title");
+            candidate.set_credits(
+                vec![
+                    ImportCredit::new(Some(first_artist), "Owner", false),
+                    ImportCredit::new(Some(second_artist), "Featured", true),
+                ],
+                0,
+            );
+            candidate.set_album(Some("Reviewed Album".to_owned()));
+            candidate.set_release_type(crate::ReleaseType::Ep);
+            candidate.set_track_number(Some(3));
+            candidate.set_disc_number(Some(2));
+            candidate.add_album_participant(second_artist);
+            candidate.set_lyrics_text(Some("[00:01.00]restored".to_owned()));
+            candidate.set_decision(ImportDecision::Skip);
+        }
+        let checked = HashSet::from([0usize]);
+        let library_root = original.library_root.clone();
+        let draft = crate::ImportDraft::capture(
+            &library_root,
+            Some(&original),
+            std::slice::from_ref(&source),
+            true,
+            ImportStorage::Copy,
+            None,
+            Some(0),
+            &checked,
+            true,
+        );
+        assert_eq!(draft.candidates.len(), 1);
+        assert_eq!(draft.checked_sources, vec![source.clone()]);
+
+        let (mut restored, _progress, _cancel) =
+            plan(&controller, vec![source.clone()], true, ImportStorage::Copy);
+        let report = draft.apply_to(&mut restored);
+        assert_eq!(report.restored, 1);
+        assert!(report.missing_candidates.is_empty());
+        let candidate = &restored.candidates[0];
+        assert_eq!(candidate.title(), "Reviewed Title");
+        assert_eq!(candidate.artist_id(), Some(first_artist));
+        assert_eq!(candidate.credits().len(), 2);
+        assert_eq!(candidate.credits()[1].artist_id, Some(second_artist));
+        assert!(candidate.credits()[1].featuring);
+        assert_eq!(candidate.album(), Some("Reviewed Album"));
+        assert_eq!(candidate.release_type(), crate::ReleaseType::Ep);
+        assert_eq!(candidate.track_number(), Some(3));
+        assert_eq!(candidate.disc_number(), Some(2));
+        assert_eq!(candidate.album_participants(), &[second_artist]);
+        assert_eq!(candidate.lyrics_text(), Some("[00:01.00]restored"));
+        assert_eq!(candidate.decision(), ImportDecision::Skip);
+        controller.shutdown();
+    }
+
+    #[test]
+    fn import_draft_restore_reports_missing_sources_and_artwork_without_failing() {
+        let dir = TempDir::new("import-draft-missing");
+        let root = dir.path().join("library");
+        let (controller, _control) = portable_controller(&root);
+        let source = wav(&dir.path().join("source"), "gone.wav", 4_410, 0.2);
+        let artwork = dir.path().join("gone-cover.png");
+        fs::write(&artwork, b"not decoded during capture").expect("artwork");
+        let (mut original, _progress, _cancel) =
+            plan(&controller, vec![source.clone()], true, ImportStorage::Copy);
+        original.candidates[0]
+            .set_artwork(&artwork)
+            .expect("fingerprint artwork");
+        let draft = crate::ImportDraft::capture(
+            &original.library_root,
+            Some(&original),
+            std::slice::from_ref(&source),
+            true,
+            ImportStorage::Copy,
+            None,
+            None,
+            &HashSet::new(),
+            false,
+        );
+        fs::remove_file(&artwork).expect("remove artwork");
+        let (mut restored, _progress, _cancel) =
+            plan(&controller, vec![source], true, ImportStorage::Copy);
+        let report = draft.apply_to(&mut restored);
+        assert_eq!(report.restored, 1);
+        assert_eq!(report.missing_assets, vec![artwork]);
+        assert!(report.summary().contains("artwork"));
         controller.shutdown();
     }
 

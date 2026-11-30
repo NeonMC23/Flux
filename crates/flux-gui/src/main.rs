@@ -19,6 +19,7 @@ mod inert;
 use icons::Icon;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -28,8 +29,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use flux_app::{
     Accent, AlbumId, Artist, AudioStatus, CROSSFADE_MAX_MS, CandidateStatus,
     CanonicalMigrationPlan, Controller, ImportAlbumTarget, ImportApplyReport, ImportDecision,
-    ImportItemState, ImportPlan, ImportProgress, ImportRequest, ImportStage, ImportStorage,
-    LyricLine, LyricsDocument, LyricsKind, PlaybackMode, PlaylistId, PreparedImport,
+    ImportDraft, ImportItemState, ImportPlan, ImportProgress, ImportRequest, ImportStage,
+    ImportStorage, LyricLine, LyricsDocument, LyricsKind, PlaybackMode, PlaylistId, PreparedImport,
     ReconcileReport, RelPath, ReleaseType, ResourceState, StorageMode, ThemePreset,
     TrackAudioReplacementPlan, TrackDeletionPlan, TrackMetadataEdit, TrackMetadataUpdatePlan,
     TrackMovePlan, ViewMode, ViewSurface, VisualizerMode, format_duration, is_track_playable,
@@ -2545,6 +2546,16 @@ struct ImportManager {
     bulk_lyrics_path: String,
     asset_error: Option<String>,
     number_error: Option<String>,
+    /// A persisted draft offered for recovery in the Source step.
+    draft_offer: Option<ImportDraft>,
+    /// Restored decisions waiting for the recovery analysis to finish.
+    pending_restore: Option<ImportDraft>,
+    /// Non-blocking recovery/save status shown alongside the workflow.
+    draft_notice: Option<String>,
+    /// Fingerprint of the last persisted review state.
+    draft_signature: Option<u64>,
+    /// Last successful draft save, used to debounce writes.
+    draft_saved_at: Option<Instant>,
 }
 
 impl ImportManager {
@@ -2596,7 +2607,104 @@ impl ImportManager {
             bulk_lyrics_path: String::new(),
             asset_error: None,
             number_error: None,
+            draft_offer: None,
+            pending_restore: None,
+            draft_notice: None,
+            draft_signature: None,
+            draft_saved_at: None,
         }
+    }
+
+    /// Fingerprint of every persisted review field. Tick-driven persistence
+    /// compares this so unchanged reviews never rewrite the journal.
+    fn draft_signature(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.recursive.hash(&mut hasher);
+        (self.storage == ImportStorage::Copy).hash(&mut hasher);
+        self.advanced_open.hash(&mut hasher);
+        for source in &self.sources {
+            source.hash(&mut hasher);
+        }
+        if let Some(target) = self.target_album.as_ref() {
+            target.album_id.get().hash(&mut hasher);
+            target.owner_artist_id.get().hash(&mut hasher);
+            target.title.hash(&mut hasher);
+            target.release_type.as_str().hash(&mut hasher);
+            target.cover.hash(&mut hasher);
+        }
+        if let Some(plan) = self.plan.as_ref() {
+            // Exclude `generation`: it advances for catalogue edits that are
+            // independently represented by the fields below.
+            for candidate in &plan.candidates {
+                candidate.source_path().hash(&mut hasher);
+                candidate.title().hash(&mut hasher);
+                candidate.artist_name().hash(&mut hasher);
+                candidate.album().hash(&mut hasher);
+                candidate.release_type().as_str().hash(&mut hasher);
+                candidate.track_number().hash(&mut hasher);
+                candidate.disc_number().hash(&mut hasher);
+                candidate.artist_id().map(ArtistId::get).hash(&mut hasher);
+                candidate.credits().len().hash(&mut hasher);
+                for credit in candidate.credits() {
+                    credit.artist_id.map(ArtistId::get).hash(&mut hasher);
+                    credit.name.hash(&mut hasher);
+                    credit.featuring.hash(&mut hasher);
+                }
+                candidate.owner_index().hash(&mut hasher);
+                for participant in candidate.album_participants() {
+                    participant.get().hash(&mut hasher);
+                }
+                candidate.artwork_path().hash(&mut hasher);
+                candidate.album_artwork_path().hash(&mut hasher);
+                candidate.lyrics_text().hash(&mut hasher);
+                match candidate.decision() {
+                    ImportDecision::ImportNew => 0u8,
+                    ImportDecision::UpdateExisting => 1,
+                    ImportDecision::Skip => 2,
+                }
+                .hash(&mut hasher);
+            }
+        }
+        self.selected.hash(&mut hasher);
+        let mut checked = self.checked.iter().copied().collect::<Vec<_>>();
+        checked.sort_unstable();
+        checked.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Applies a restored draft after recovery analysis completed. Returns the
+    /// saved selection index so the caller can keep the editor fields in sync.
+    fn apply_pending_restore(&mut self) -> Option<usize> {
+        let draft = self.pending_restore.take()?;
+        let Some(plan) = self.plan.as_mut() else {
+            self.pending_restore = Some(draft);
+            return None;
+        };
+        let report = draft.apply_to(plan);
+        let checked = plan
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                draft
+                    .checked_sources
+                    .iter()
+                    .any(|path| path == candidate.source_path())
+            })
+            .map(|(index, _)| index)
+            .collect::<HashSet<_>>();
+        let selected = draft
+            .selected_source
+            .as_ref()
+            .and_then(|path| plan.candidates.iter().position(|c| c.source_path() == path));
+        self.checked = checked;
+        let mut notice = report.summary();
+        for warning in report.warnings {
+            notice.push(' ');
+            notice.push_str(&warning);
+        }
+        self.draft_notice = Some(notice);
+        selected
     }
 
     fn target_album(&self) -> Option<ImportAlbumTarget> {
@@ -2757,6 +2865,9 @@ struct FluxReady {
     track_editor: Option<TrackEditor>,
     track_editor_advanced_open: bool,
     import_manager: Option<ImportManager>,
+    /// Per-user directory for crash-recovery journals. `None` disables draft
+    /// persistence (tests and environments without an app-data path).
+    import_draft_dir: Option<PathBuf>,
     /// True while the Import workflow is hosted in a real secondary window.
     /// The main window then omits the in-app overlay.
     import_window_active: bool,
@@ -3063,6 +3174,8 @@ enum Message {
     ImportReviewConfirm,
     ImportReviewBack,
     ImportBackToOrganize,
+    ImportDraftRestore,
+    ImportDraftDiscard,
     ImportCancel,
     ImportAdvancedToggled,
     OpenLibraryPressed,
@@ -3479,6 +3592,11 @@ impl FluxReady {
             track_editor: None,
             track_editor_advanced_open: false,
             import_manager: None,
+            import_draft_dir: if cfg!(test) {
+                None
+            } else {
+                flux_app::import_draft::default_draft_dir()
+            },
             import_window_active: false,
             import_request_seq: 0,
             deletion_manager: None,
@@ -4731,6 +4849,7 @@ impl FluxReady {
         if let Some(manager) = self.import_manager.as_mut() {
             manager.target_album = None;
         }
+        self.offer_import_draft();
         self.show_setup = false;
         self.track_editor = None;
         self.external_drag_hover = false;
@@ -4773,6 +4892,146 @@ impl FluxReady {
         }
         self.import_manager = None;
         self.external_drag_hover = false;
+    }
+
+    /// Offers a persisted draft for the active library, if one exists.
+    ///
+    /// Only the Source step with no in-memory work is eligible, so a normal
+    /// selection is never replaced by an older draft. Corrupt or newer
+    /// journals are reported but never modified.
+    fn offer_import_draft(&mut self) {
+        if self
+            .import_manager
+            .as_ref()
+            .is_some_and(|manager| !manager.sources.is_empty() || manager.plan.is_some())
+        {
+            return;
+        }
+        let Some(root) = self.controller.canonical_root().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(dir) = self.import_draft_dir.clone() else {
+            return;
+        };
+        let loaded = flux_app::import_draft::load_draft_in(&dir, &root);
+        let Some(manager) = self.import_manager.as_mut() else {
+            return;
+        };
+        match loaded {
+            Ok(Some(draft)) => {
+                manager.draft_offer = Some(draft);
+                manager.draft_notice = None;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                manager.draft_notice = Some(format!(
+                    "A saved import draft could not be offered ({error}). The file was kept on disk for inspection."
+                ));
+            }
+        }
+    }
+
+    /// Persists the current review state when it differs from the last save.
+    ///
+    /// Failures are reported once in the non-blocking notice area; they never
+    /// interrupt the review, and a successful commit always remains the only
+    /// path that publishes catalogue changes.
+    fn persist_import_draft(&mut self) {
+        let Some(root) = self.controller.canonical_root().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(dir) = self.import_draft_dir.clone() else {
+            return;
+        };
+        let Some(manager) = self.import_manager.as_ref() else {
+            return;
+        };
+        if manager.sources.is_empty() && manager.plan.is_none() {
+            return;
+        }
+        if matches!(
+            manager.stage,
+            ImportUiStage::Importing | ImportUiStage::Completed | ImportUiStage::Cancelled
+        ) {
+            // Importing: the prepared batch is frozen. Completed/Cancelled: the
+            // journal was deliberately cleared, so a later Tick must not
+            // recreate it.
+            return;
+        }
+        let signature = manager.draft_signature();
+        if manager.draft_signature == Some(signature) {
+            return;
+        }
+        let draft = ImportDraft::capture(
+            &root,
+            manager.plan.as_ref(),
+            &manager.sources,
+            manager.recursive,
+            manager.storage,
+            manager.target_album.as_ref(),
+            manager.selected,
+            &manager.checked,
+            manager.advanced_open,
+        );
+        let saved = flux_app::import_draft::save_draft_in(&dir, &draft);
+        if let Some(manager) = self.import_manager.as_mut() {
+            match saved {
+                Ok(_) => {
+                    manager.draft_signature = Some(signature);
+                    manager.draft_saved_at = Some(Instant::now());
+                }
+                Err(error) => {
+                    manager.draft_notice = Some(format!(
+                        "The import draft could not be saved automatically: {error}. The in-memory review is unaffected."
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Removes the persisted journal and resets save bookkeeping.
+    fn clear_import_draft(&mut self) {
+        if let Some(root) = self.controller.canonical_root().map(Path::to_path_buf)
+            && let Some(dir) = self.import_draft_dir.as_deref()
+        {
+            flux_app::import_draft::clear_draft_in(dir, &root);
+        }
+        if let Some(manager) = self.import_manager.as_mut() {
+            manager.draft_offer = None;
+            manager.pending_restore = None;
+            manager.draft_signature = None;
+            manager.draft_saved_at = None;
+            manager.draft_notice = None;
+        }
+    }
+
+    fn restore_import_draft(&mut self) -> Task<Message> {
+        let Some(draft) = self
+            .import_manager
+            .as_mut()
+            .and_then(|manager| manager.draft_offer.take())
+        else {
+            return Task::none();
+        };
+        let generation = self.controller.generation();
+        if let Some(manager) = self.import_manager.as_mut() {
+            manager.sources = draft.sources.clone();
+            manager.recursive = draft.recursive;
+            manager.storage = if draft.copy_into_library {
+                ImportStorage::Copy
+            } else {
+                ImportStorage::Reference
+            };
+            manager.advanced_open = draft.advanced_open;
+            manager.target_album = draft
+                .target_album
+                .as_ref()
+                .map(|target| target.to_target(generation));
+            manager.pending_restore = Some(draft);
+            manager.error = None;
+            manager.stage = ImportUiStage::Choose;
+        }
+        self.start_import_scan()
     }
 
     fn start_import_scan(&mut self) -> Task<Message> {
@@ -5155,6 +5414,9 @@ impl FluxReady {
             manager.progress_view.message =
                 "Import cancelled; no catalogue changes were made.".to_owned();
             manager.prepared = Some(prepared);
+            // An explicit cancellation abandons the draft; crash recovery is
+            // only offered for work the user did not deliberately cancel.
+            self.clear_import_draft();
             return;
         }
         let Some(plan) = manager.plan.clone() else {
@@ -5192,6 +5454,18 @@ impl FluxReady {
                 manager.progress_view.stage = ImportStage::Failed;
                 manager.progress_view.message = error;
             }
+        }
+        let should_clear = self
+            .import_manager
+            .as_ref()
+            .and_then(|manager| manager.report.as_ref())
+            .is_some_and(|report| report.failed == 0 || report.imported + report.updated > 0);
+        if should_clear {
+            // Nothing is left to recover: either the whole reviewed batch was
+            // published, or at least one Track was published and replaying the
+            // draft could duplicate it. Only an all-failed commit keeps the
+            // journal.
+            self.clear_import_draft();
         }
     }
 
@@ -5261,7 +5535,12 @@ impl FluxReady {
         let Some(manager) = self.import_manager.as_mut() else {
             return (0, 0);
         };
-        merge_import_sources(&mut manager.sources, sources)
+        let result = merge_import_sources(&mut manager.sources, sources);
+        manager.draft_offer = None;
+        if result.0 > 0 {
+            self.persist_import_draft();
+        }
+        result
     }
 
     fn start_import_from_selection(
@@ -5683,6 +5962,29 @@ impl FluxReady {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_inner(message.clone());
+        self.after_update(&message);
+        task
+    }
+
+    /// Side effects that must run after every message, including early returns
+    /// inside the update match. Import draft persistence is debounced here so
+    /// no individual edit handler needs its own write.
+    fn after_update(&mut self, message: &Message) {
+        if !matches!(message, Message::Tick) || self.import_manager.is_none() {
+            return;
+        }
+        let due = self.import_manager.as_ref().is_some_and(|manager| {
+            manager
+                .draft_saved_at
+                .is_none_or(|saved| saved.elapsed() >= Duration::from_millis(1_200))
+        });
+        if due {
+            self.persist_import_draft();
+        }
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         if self.closed {
             return Task::none();
         }
@@ -6760,6 +7062,7 @@ impl FluxReady {
                     .import_manager
                     .as_ref()
                     .is_none_or(|manager| manager.recursive);
+                self.clear_import_draft();
                 self.import_manager = Some(ImportManager::new());
                 if let Some(manager) = self.import_manager.as_mut() {
                     manager.recursive = recursive;
@@ -6769,6 +7072,13 @@ impl FluxReady {
                 self.show_setup = false;
                 self.track_editor = None;
                 self.external_drag_hover = false;
+            }
+            Message::ImportDraftRestore => return self.restore_import_draft(),
+            Message::ImportDraftDiscard => {
+                self.clear_import_draft();
+                if let Some(manager) = self.import_manager.as_mut() {
+                    manager.error = None;
+                }
             }
             Message::ImportNoop => {}
             Message::ImportNativeFiles => return self.native_files_task(),
@@ -6895,18 +7205,36 @@ impl FluxReady {
                 }
             }
             Message::ImportRecursiveToggled => {
+                let mut changed = false;
                 if let Some(manager) = self.import_manager.as_mut() {
                     manager.recursive = !manager.recursive;
+                    changed = true;
+                }
+                if changed {
+                    self.persist_import_draft();
                 }
             }
             Message::ImportAnalyze => return self.start_import_scan(),
             Message::ImportRemoveSource(index) => {
+                let mut removed = false;
                 if let Some(manager) = self.import_manager.as_mut()
                     && index < manager.sources.len()
                 {
                     manager.sources.remove(index);
                     manager.error = None;
                     manager.stage = ImportUiStage::Choose;
+                    removed = true;
+                }
+                if removed {
+                    if self
+                        .import_manager
+                        .as_ref()
+                        .is_some_and(|manager| manager.sources.is_empty())
+                    {
+                        self.clear_import_draft();
+                    } else {
+                        self.persist_import_draft();
+                    }
                 }
             }
             Message::ImportClearSources => {
@@ -6915,6 +7243,7 @@ impl FluxReady {
                     manager.error = None;
                     manager.stage = ImportUiStage::Choose;
                 }
+                self.clear_import_draft();
             }
             Message::ImportPlanReady(_, request_id, plan) => {
                 let Some(manager) = self.import_manager.as_mut() else {
@@ -6951,7 +7280,11 @@ impl FluxReady {
                     );
                 } else {
                     manager.select_candidate(0);
+                    if let Some(selected) = manager.apply_pending_restore() {
+                        manager.select_candidate(selected);
+                    }
                 }
+                self.persist_import_draft();
             }
             Message::ImportPrepared(_, request_id, prepared) => {
                 if self
@@ -8351,17 +8684,18 @@ impl FluxReady {
                 }
             }
             Message::ImportCancel => {
-                if let Some(manager) = self.import_manager.as_mut() {
-                    if matches!(
+                let abandon = self.import_manager.as_ref().is_some_and(|manager| {
+                    !matches!(
                         manager.stage,
                         ImportUiStage::Scanning | ImportUiStage::Importing
-                    ) {
-                        manager.cancel.store(true, Ordering::Release);
-                        manager.progress_view.message =
-                            "Cancelling at the next safe point…".to_owned();
-                    } else {
-                        self.import_manager = None;
-                    }
+                    )
+                });
+                if abandon {
+                    self.clear_import_draft();
+                    self.import_manager = None;
+                } else if let Some(manager) = self.import_manager.as_mut() {
+                    manager.cancel.store(true, Ordering::Release);
+                    manager.progress_view.message = "Cancelling at the next safe point…".to_owned();
                 }
             }
             Message::OpenLibraryPressed => {
@@ -10299,6 +10633,7 @@ impl FluxReady {
                     return Task::none();
                 }
                 self.closed = true;
+                self.persist_import_draft();
                 let _ = self.controller.save_index();
                 self.controller.shutdown_in_place();
                 return window::close(id);
@@ -11921,6 +12256,50 @@ impl FluxReady {
             return body.into();
         }
 
+        if let Some(draft) = manager.draft_offer.as_ref() {
+            body = body.push(
+                container(
+                    column![
+                        row![
+                            icons::icon::<Message>(Icon::Clock, 15.0, accent()),
+                            text("Unfinished import draft")
+                                .size(ts(13.5))
+                                .color(text_color()),
+                            iced::widget::Space::new().width(Length::Fill),
+                            text(draft.age_label()).size(ts(10.5)).color(muted_color()),
+                        ]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                        text(format!(
+                            "{} source(s) and {} reviewed Track(s) were saved before Flux closed.",
+                            draft.source_count(),
+                            draft.candidates.len()
+                        ))
+                        .size(ts(11.5))
+                        .color(muted_color()),
+                        row![
+                            button(text("Restore draft").size(ts(12.0)))
+                                .style(accent_button_style)
+                                .padding([6, 11])
+                                .on_press(Message::ImportDraftRestore),
+                            button(text("Discard").size(ts(11.5)))
+                                .style(ghost_style)
+                                .padding([6, 10])
+                                .on_press(Message::ImportDraftDiscard),
+                        ]
+                        .spacing(7),
+                    ]
+                    .spacing(7),
+                )
+                .padding(11)
+                .width(Length::Fill)
+                .style(card_style),
+            );
+        }
+        if let Some(notice) = manager.draft_notice.as_ref() {
+            body = body.push(text(notice.clone()).size(ts(10.5)).color(muted_color()));
+        }
+
         body = body.push(
             text("Choose where the music comes from")
                 .size(ts(13.5))
@@ -12476,6 +12855,9 @@ impl FluxReady {
         );
         if manager.stage == ImportUiStage::Importing {
             body = body.push(self.import_progress_view(manager));
+        }
+        if let Some(notice) = manager.draft_notice.as_ref() {
+            body = body.push(text(notice.clone()).size(ts(10.5)).color(muted_color()));
         }
         if let Some(error) = &manager.error {
             body = body.push(text(error).size(ts(11.5)).color(DANGER));
@@ -23664,6 +24046,11 @@ mod tests {
             track_editor: None,
             track_editor_advanced_open: false,
             import_manager: None,
+            import_draft_dir: if cfg!(test) {
+                None
+            } else {
+                flux_app::import_draft::default_draft_dir()
+            },
             import_window_active: false,
             import_request_seq: 0,
             deletion_manager: None,
@@ -24506,6 +24893,127 @@ mod tests {
             gui.import_manager.as_ref().expect("manager").stage,
             ImportUiStage::Completed,
             "retry after fixing the baseline succeeds without redoing organization"
+        );
+        gui.controller.shutdown();
+    }
+
+    #[test]
+    fn crashed_import_draft_is_offered_and_restored_through_gui_messages() {
+        let dir = TempDir::new("gui-import-draft-recovery");
+        let root = dir.path().join("library");
+        let mut gui = open_canonical_gui(&dir, &root);
+        gui.import_draft_dir = Some(dir.path().join("drafts"));
+        let source = dir.path().join("source/track.wav");
+        std::fs::create_dir_all(source.parent().expect("parent")).expect("dirs");
+        std::fs::write(&source, minimal_wav()).expect("wav");
+
+        send(&mut gui, Message::ImportOpen);
+        gui.add_import_sources(vec![source.clone()]);
+        let plan = prepare_import_plan(
+            gui_import_request(&gui, vec![source.clone()]),
+            Arc::new(Mutex::new(ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        send(&mut gui, Message::ImportPlanReady(0, 0, Box::new(plan)));
+        send(
+            &mut gui,
+            Message::ImportTitleChanged("Recovered Title".to_owned()),
+        );
+        send(&mut gui, Message::ImportToggleChecked(0));
+        gui.persist_import_draft();
+        let journal = flux_app::import_draft::draft_path_in(
+            gui.import_draft_dir.as_deref().expect("dir"),
+            &root,
+        );
+        assert!(journal.is_file(), "the review journal is written");
+
+        // Simulate an abrupt process restart: the in-memory manager is gone,
+        // but the journal must still offer the reviewed work.
+        gui.import_manager = None;
+        send(&mut gui, Message::ImportOpen);
+        let offer = gui
+            .import_manager
+            .as_ref()
+            .and_then(|manager| manager.draft_offer.clone())
+            .expect("draft offer");
+        assert_eq!(offer.sources, vec![source.clone()]);
+        assert_eq!(offer.candidates.len(), 1);
+
+        send(&mut gui, Message::ImportDraftRestore);
+        let (request_id, pending) = gui
+            .import_manager
+            .as_ref()
+            .map(|manager| (manager.request_id, manager.pending_restore.is_some()))
+            .expect("manager");
+        assert!(pending, "restore waits for the recovery analysis");
+
+        let plan = prepare_import_plan(
+            gui_import_request(&gui, vec![source]),
+            Arc::new(Mutex::new(ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        send(
+            &mut gui,
+            Message::ImportPlanReady(0, request_id, Box::new(plan)),
+        );
+        let manager = gui.import_manager.as_ref().expect("manager");
+        assert_eq!(manager.stage, ImportUiStage::Review);
+        assert_eq!(
+            manager
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.candidates.first())
+                .map(|candidate| candidate.title().to_owned()),
+            Some("Recovered Title".to_owned())
+        );
+        assert!(manager.checked.contains(&0), "bulk checks are restored");
+        assert!(
+            manager
+                .draft_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Recovered draft")),
+            "{:?}",
+            manager.draft_notice
+        );
+        gui.controller.shutdown();
+    }
+
+    #[test]
+    fn draft_discard_removes_the_journal_and_clears_the_offer() {
+        let dir = TempDir::new("gui-import-draft-discard");
+        let root = dir.path().join("library");
+        let mut gui = open_canonical_gui(&dir, &root);
+        gui.import_draft_dir = Some(dir.path().join("drafts"));
+        let source = dir.path().join("source/track.wav");
+        std::fs::create_dir_all(source.parent().expect("parent")).expect("dirs");
+        std::fs::write(&source, minimal_wav()).expect("wav");
+        send(&mut gui, Message::ImportOpen);
+        gui.add_import_sources(vec![source.clone()]);
+        let plan = prepare_import_plan(
+            gui_import_request(&gui, vec![source]),
+            Arc::new(Mutex::new(ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        send(&mut gui, Message::ImportPlanReady(0, 0, Box::new(plan)));
+        gui.persist_import_draft();
+        let journal = flux_app::import_draft::draft_path_in(
+            gui.import_draft_dir.as_deref().expect("dir"),
+            &root,
+        );
+        assert!(journal.is_file());
+        gui.import_manager = None;
+        send(&mut gui, Message::ImportOpen);
+        assert!(
+            gui.import_manager
+                .as_ref()
+                .is_some_and(|manager| manager.draft_offer.is_some())
+        );
+        send(&mut gui, Message::ImportDraftDiscard);
+        assert!(!journal.exists(), "explicit discard removes the journal");
+        assert!(
+            gui.import_manager
+                .as_ref()
+                .is_some_and(|manager| manager.draft_offer.is_none())
         );
         gui.controller.shutdown();
     }
@@ -26730,11 +27238,20 @@ mod tests {
         let progress = Arc::new(Mutex::new(ImportProgress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let plan = prepare_import_plan(request, progress, cancel);
+        gui.import_draft_dir = Some(dir.path().join("drafts"));
         send(&mut gui, Message::ImportOpen);
         send(&mut gui, Message::ImportPlanReady(0, 0, Box::new(plan)));
         let manager = gui.import_manager.as_ref().expect("manager open");
         assert_eq!(manager.stage, ImportUiStage::Review);
         assert_eq!(manager.selected, Some(0));
+        let journal = flux_app::import_draft::draft_path_in(
+            gui.import_draft_dir.as_deref().expect("dir"),
+            &root,
+        );
+        assert!(
+            journal.is_file(),
+            "the review is journaled before the final step"
+        );
 
         send(
             &mut gui,
@@ -26796,6 +27313,15 @@ mod tests {
         send(&mut gui, Message::ImportPrepared(0, 0, Box::new(prepared)));
         let manager = gui.import_manager.as_ref().expect("manager");
         assert_eq!(manager.stage, ImportUiStage::Completed);
+        assert!(
+            !journal.exists(),
+            "a clean commit removes the recovery journal"
+        );
+        send(&mut gui, Message::Tick);
+        assert!(
+            !journal.exists(),
+            "a later Tick never recreates a completed draft"
+        );
         let track = gui.controller.tracks()[0].1.clone();
         assert_eq!(track.title(), "GUI imported title");
         assert_eq!(track.artist(), Some("Artist"));
