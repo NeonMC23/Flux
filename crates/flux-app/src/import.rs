@@ -5821,6 +5821,49 @@ mod tests {
     }
 
     #[test]
+    fn embedded_artwork_fallback_candidates_follow_album_and_artist_order() {
+        let dir = TempDir::new("embedded-artwork-candidates");
+        let root = dir.path().join("FluxLibrary");
+        let (mut controller, _control) = canonical_controller(&root);
+        let source = wav(
+            &dir.path().join("Fallback Artist/Fallback Album"),
+            "01 Candidate.wav",
+            4_410,
+            0.2,
+        );
+        let request = canonical_request(&controller, &root, vec![source], None);
+        let plan = prepare_import_plan(
+            request,
+            Arc::new(Mutex::new(ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let prepared = prepared_for(&plan);
+        controller
+            .apply_import_plan(&plan, &prepared)
+            .expect("import");
+        let (track_id, track) = controller.tracks()[0].clone();
+        let managed = track.source().path().to_path_buf();
+        assert!(managed.is_file());
+        let album = controller.track_album_id(track_id).expect("album");
+        let artist = controller.track_artist_id(track_id).expect("artist");
+        assert_eq!(
+            controller.album_embedded_artwork_path(album),
+            Some(managed.clone()),
+            "the first Album track in canonical order is the deterministic candidate"
+        );
+        assert_eq!(
+            controller.artist_embedded_artwork_path(artist),
+            Some(managed.clone()),
+            "Artist fallback uses the first associated Album"
+        );
+        assert_eq!(
+            controller.track_embedded_artwork_path(track_id),
+            Some(managed)
+        );
+        controller.shutdown();
+    }
+
+    #[test]
     fn canonical_stale_source_and_stale_metadata_are_rejected_without_writes() {
         let dir = TempDir::new("canonical-stale-conflict");
         let root = dir.path().join("FluxLibrary");

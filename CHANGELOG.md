@@ -24,10 +24,27 @@ authorized release.
   by a later UI tick.
 - Corrupt, newer and wrong-library journals are reported and preserved.
 
+### Artwork
+
+- Added a bounded, read-only embedded-picture fallback after managed Track,
+  Album and Artist inheritance. Album fallback uses the first playable Track in
+  canonical order; Artist fallback uses the first associated Album's first
+  Track; standalone Tracks use their own file.
+- Embedded extraction and decoding run on the artwork worker with the existing
+  512 MiB container, 16 MiB payload, PNG/JPEG/WebP, 4096 px and 16 MP bounds.
+  Empty containers are negative-cached without an error badge.
+- The cache key includes the audio path, modification time and length, so
+  audio replacement invalidates the picture. Embedded artwork is never copied
+  into the catalogue or written back to audio tags.
+- Album detail reports `embedded` instead of `fallback` when the displayed
+  picture came from the audio container.
+
 ### Documentation
 
 - Added `docs/m32-import-draft-recovery.md` with the journal model, save/clear
   semantics, corruption handling, tests and known limitations.
+- Added `docs/m32-embedded-artwork-fallback.md` with the resolution order,
+  bounds, caching, tests and limitations.
 
 ## Unreleased — M31 import reliability, personalization and audio-reactive UI
 

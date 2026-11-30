@@ -132,8 +132,10 @@ pub use flux_library::canonical_migrate::{
 pub use flux_library::migrate::{MigrationError, MigrationPlan, MigrationReport, MigrationStage};
 pub use flux_library::write_atomic;
 pub use flux_library::{
-    Artist, Availability, MetadataOverrides, PortableStoreError, ReconcileOutcome, ReconcileReport,
-    RecoveryInfo, RelPath, RelinkCandidates, RelinkError, StoreError, is_supported_audio_path,
+    Artist, Availability, EmbeddedArtwork, MAX_EMBEDDED_ARTWORK_BYTES,
+    MAX_EMBEDDED_ARTWORK_CONTAINER_BYTES, MetadataOverrides, PortableStoreError, ReconcileOutcome,
+    ReconcileReport, RecoveryInfo, RelPath, RelinkCandidates, RelinkError, StoreError,
+    is_supported_audio_path, read_embedded_artwork,
 };
 
 /// Whether real device audio is available to this controller's engine.
@@ -5298,6 +5300,47 @@ impl Controller {
             }
         }
         None
+    }
+
+    /// First playable audio file in canonical Album order that can provide a
+    /// bounded embedded-picture fallback.
+    ///
+    /// This reports a *candidate* only; the front-end still has to decode the
+    /// picture within its own bounds. It is consulted only after managed Album,
+    /// Track and Artist artwork resolution returns nothing.
+    #[must_use]
+    pub fn album_embedded_artwork_path(&self, id: AlbumId) -> Option<PathBuf> {
+        for track in self.album_tracks(id) {
+            let Some(track) = self.track(track) else {
+                continue;
+            };
+            let path = track.source().path();
+            if path.is_file() {
+                return Some(path.to_path_buf());
+            }
+        }
+        None
+    }
+
+    /// Deterministic embedded-picture fallback for an Artist: the first
+    /// playable Track of the first associated Album in stable Album order.
+    #[must_use]
+    pub fn artist_embedded_artwork_path(&self, id: ArtistId) -> Option<PathBuf> {
+        let mut albums = self.albums_owned_by(id);
+        albums.extend(self.albums_participating_for(id));
+        albums.extend(self.albums_credited_for(id));
+        albums.sort_by_key(|album| album.get());
+        albums.dedup();
+        albums
+            .into_iter()
+            .find_map(|album| self.album_embedded_artwork_path(album))
+    }
+
+    /// Playable audio file for a standalone Track's embedded-picture fallback.
+    #[must_use]
+    pub fn track_embedded_artwork_path(&self, id: TrackId) -> Option<PathBuf> {
+        let path = self.track(id)?.source().path();
+        path.is_file().then(|| path.to_path_buf())
     }
 
     /// Assigns or replaces a Track-specific artwork override. Album artwork is

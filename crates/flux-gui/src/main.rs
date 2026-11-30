@@ -1548,6 +1548,9 @@ struct ArtworkKey {
     path: PathBuf,
     modified_ns: u128,
     len: u64,
+    /// True when `path` is an audio file whose embedded picture is decoded
+    /// instead of a managed image file.
+    embedded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1563,6 +1566,14 @@ struct ArtworkEntry {
 }
 
 fn artwork_key(owner: ArtworkOwner, path: PathBuf) -> ArtworkKey {
+    key_for_path(owner, path, false)
+}
+
+fn embedded_artwork_key(owner: ArtworkOwner, path: PathBuf) -> ArtworkKey {
+    key_for_path(owner, path, true)
+}
+
+fn key_for_path(owner: ArtworkOwner, path: PathBuf, embedded: bool) -> ArtworkKey {
     let metadata = std::fs::metadata(&path).ok();
     let modified_ns = metadata
         .as_ref()
@@ -1575,6 +1586,7 @@ fn artwork_key(owner: ArtworkOwner, path: PathBuf) -> ArtworkKey {
         path,
         modified_ns,
         len,
+        embedded,
     }
 }
 
@@ -1586,11 +1598,12 @@ fn preview_handle(path: &Path) -> Result<ImageHandle, String> {
     .map(|data| data.handle)
 }
 
+/// Sentinel used when an audio container simply has no usable picture. The
+/// cache records an empty result without presenting a decoding error.
+const NO_EMBEDDED_ARTWORK: &str = "no embedded artwork";
+
 fn decode_artwork(key: &ArtworkKey) -> Result<ArtworkData, String> {
     const MAX_BYTES: u64 = 32 * 1024 * 1024;
-    const MAX_DIMENSION: u32 = 4096;
-    const MAX_PIXELS: u64 = 16_000_000;
-    const THUMB: u32 = 512;
 
     let metadata = std::fs::metadata(&key.path)
         .map_err(|_| "cover file is missing or unreadable".to_owned())?;
@@ -1600,22 +1613,37 @@ fn decode_artwork(key: &ArtworkKey) -> Result<ArtworkData, String> {
     if metadata.len() == 0 {
         return Err("cover file is empty".to_owned());
     }
+    if key.embedded {
+        let artwork = flux_app::read_embedded_artwork(&key.path)?;
+        let Some(artwork) = artwork else {
+            return Err(NO_EMBEDDED_ARTWORK.to_owned());
+        };
+        return decode_artwork_bytes(&artwork.bytes, "embedded picture");
+    }
     if metadata.len() > MAX_BYTES {
         return Err("cover file is too large (limit 32 MiB)".to_owned());
     }
-    let reader = image::ImageReader::open(&key.path)
-        .map_err(|_| "cover file cannot be opened".to_owned())?
+    let bytes = std::fs::read(&key.path).map_err(|_| "cover file cannot be read".to_owned())?;
+    decode_artwork_bytes(&bytes, "cover")
+}
+
+fn decode_artwork_bytes(bytes: &[u8], label: &str) -> Result<ArtworkData, String> {
+    const MAX_DIMENSION: u32 = 4096;
+    const MAX_PIXELS: u64 = 16_000_000;
+    const THUMB: u32 = 512;
+
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|_| "cover file format cannot be identified".to_owned())?;
+        .map_err(|_| format!("{label} format cannot be identified"))?;
     if !matches!(
         reader.format(),
         Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
     ) {
-        return Err("cover must be PNG, JPEG or WebP".to_owned());
+        return Err(format!("{label} must be PNG, JPEG or WebP"));
     }
     let (width, height) = reader
         .into_dimensions()
-        .map_err(|_| "cover dimensions cannot be read".to_owned())?;
+        .map_err(|_| format!("{label} dimensions cannot be read"))?;
     if width == 0
         || height == 0
         || width > MAX_DIMENSION
@@ -1623,10 +1651,11 @@ fn decode_artwork(key: &ArtworkKey) -> Result<ArtworkData, String> {
         || u64::from(width).saturating_mul(u64::from(height)) > MAX_PIXELS
     {
         return Err(format!(
-            "cover dimensions are unreasonable ({width}×{height})"
+            "{label} dimensions are unreasonable ({width}×{height})"
         ));
     }
-    let decoded = image::open(&key.path).map_err(|_| "cover image cannot be decoded".to_owned())?;
+    let decoded =
+        image::load_from_memory(bytes).map_err(|_| format!("{label} cannot be decoded"))?;
     let thumb = decoded.thumbnail(THUMB, THUMB);
     let rgba = thumb.to_rgba8();
     let (width, height) = rgba.dimensions();
@@ -6603,23 +6632,46 @@ impl FluxReady {
             },
             Message::ArtworkLoaded(_, key, result) => {
                 self.artwork_loading.remove(&key);
+                let current_key = |path: PathBuf, embedded: bool| {
+                    if embedded {
+                        embedded_artwork_key(key.owner, path)
+                    } else {
+                        artwork_key(key.owner, path)
+                    }
+                };
                 let still_current = match key.owner {
-                    ArtworkOwner::Album(album) => self
-                        .controller
-                        .effective_album_artwork(album)
-                        .is_some_and(|(path, _)| artwork_key(key.owner, path) == key),
-                    ArtworkOwner::Artist(artist) => self
-                        .controller
-                        .effective_artist_artwork(artist)
-                        .is_some_and(|(path, _)| artwork_key(key.owner, path) == key),
-                    ArtworkOwner::Track(track) => self
-                        .controller
-                        .track_artwork_path(track)
-                        .is_some_and(|path| artwork_key(key.owner, path) == key),
+                    ArtworkOwner::Album(album) => {
+                        if let Some((path, _)) = self.controller.effective_album_artwork(album) {
+                            current_key(path, false) == key
+                        } else {
+                            self.controller
+                                .album_embedded_artwork_path(album)
+                                .is_some_and(|path| current_key(path, true) == key)
+                        }
+                    }
+                    ArtworkOwner::Artist(artist) => {
+                        if let Some((path, _)) = self.controller.effective_artist_artwork(artist) {
+                            current_key(path, false) == key
+                        } else {
+                            self.controller
+                                .artist_embedded_artwork_path(artist)
+                                .is_some_and(|path| current_key(path, true) == key)
+                        }
+                    }
+                    ArtworkOwner::Track(track) => {
+                        if let Some(path) = self.controller.track_artwork_path(track) {
+                            current_key(path, false) == key
+                        } else {
+                            self.controller
+                                .track_embedded_artwork_path(track)
+                                .is_some_and(|path| current_key(path, true) == key)
+                        }
+                    }
                 };
                 if still_current {
                     let (handle, error) = match result {
                         Ok(data) => (Some(data.handle), None),
+                        Err(error) if error == NO_EMBEDDED_ARTWORK => (None, None),
                         Err(error) => (None, Some(error)),
                     };
                     let owner = key.owner;
@@ -15596,11 +15648,20 @@ impl FluxReady {
         });
         let mut tasks = Vec::new();
         for album_id in self.artwork_targets() {
-            let Some((path, _)) = self.controller.effective_album_artwork(album_id) else {
-                self.artwork.remove(&album_id);
-                continue;
+            let (path, embedded) =
+                if let Some((path, _)) = self.controller.effective_album_artwork(album_id) {
+                    (path, false)
+                } else if let Some(path) = self.controller.album_embedded_artwork_path(album_id) {
+                    (path, true)
+                } else {
+                    self.artwork.remove(&album_id);
+                    continue;
+                };
+            let key = if embedded {
+                embedded_artwork_key(ArtworkOwner::Album(album_id), path)
+            } else {
+                artwork_key(ArtworkOwner::Album(album_id), path)
             };
-            let key = artwork_key(ArtworkOwner::Album(album_id), path);
             if self
                 .artwork
                 .get(&album_id)
@@ -15622,34 +15683,44 @@ impl FluxReady {
                 break;
             }
         }
-        let mut extra_targets: Vec<(ArtworkOwner, PathBuf)> = Vec::new();
-        if let Some(artist) = self.selected_artist_id()
-            && let Some((path, _)) = self.controller.effective_artist_artwork(artist)
-        {
-            extra_targets.push((ArtworkOwner::Artist(artist), path));
+        let mut extra_targets: Vec<(ArtworkOwner, PathBuf, bool)> = Vec::new();
+        let artist_target = |artist: ArtistId, targets: &mut Vec<_>| {
+            if let Some((path, _)) = self.controller.effective_artist_artwork(artist) {
+                targets.push((ArtworkOwner::Artist(artist), path, false));
+            } else if let Some(path) = self.controller.artist_embedded_artwork_path(artist) {
+                targets.push((ArtworkOwner::Artist(artist), path, true));
+            }
+        };
+        if let Some(artist) = self.selected_artist_id() {
+            artist_target(artist, &mut extra_targets);
         }
         for artist in self.visible_artist_image_targets() {
-            if let Some((path, _)) = self.controller.effective_artist_artwork(artist) {
-                extra_targets.push((ArtworkOwner::Artist(artist), path));
-            }
+            artist_target(artist, &mut extra_targets);
         }
-        for track in self.visible_track_targets().into_iter().take(64) {
+        let track_target = |track: TrackId, targets: &mut Vec<_>| {
             if let Some(path) = self.controller.track_artwork_path(track) {
-                extra_targets.push((ArtworkOwner::Track(track), path));
+                targets.push((ArtworkOwner::Track(track), path, false));
+            } else if self.controller.track_album_id(track).is_none()
+                && let Some(path) = self.controller.track_embedded_artwork_path(track)
+            {
+                targets.push((ArtworkOwner::Track(track), path, true));
             }
+        };
+        for track in self.visible_track_targets().into_iter().take(64) {
+            track_target(track, &mut extra_targets);
         }
-        if let Some(track) = self.controller.current_id()
-            && let Some(path) = self.controller.track_artwork_path(track)
-        {
-            extra_targets.push((ArtworkOwner::Track(track), path));
+        if let Some(track) = self.controller.current_id() {
+            track_target(track, &mut extra_targets);
         }
-        if let Some(editor) = &self.track_editor
-            && let Some(path) = self.controller.track_artwork_path(editor.id)
-        {
-            extra_targets.push((ArtworkOwner::Track(editor.id), path));
+        if let Some(editor) = &self.track_editor {
+            track_target(editor.id, &mut extra_targets);
         }
-        for (owner, path) in extra_targets {
-            let key = artwork_key(owner, path);
+        for (owner, path, embedded) in extra_targets {
+            let key = if embedded {
+                embedded_artwork_key(owner, path)
+            } else {
+                artwork_key(owner, path)
+            };
             let cached = match owner {
                 ArtworkOwner::Album(album) => self
                     .artwork
@@ -20651,6 +20722,10 @@ impl FluxReady {
                                     .is_some()
                                 {
                                     "inherited"
+                                } else if self.artwork.get(&album_id).is_some_and(|entry| {
+                                    entry.key.embedded && entry.handle.is_some()
+                                }) {
+                                    "embedded"
                                 } else {
                                     "fallback"
                                 }
@@ -25730,6 +25805,7 @@ mod tests {
             path: PathBuf::from("stale-cover.png"),
             modified_ns: 0,
             len: 0,
+            embedded: false,
         };
         gui.artwork_loading.insert(key.clone());
         let _ = gui.update(Message::ArtworkLoaded(
@@ -25811,6 +25887,7 @@ mod tests {
             path: PathBuf::from("old-cover.png"),
             modified_ns: 0,
             len: 0,
+            embedded: false,
         });
         gui.window_width = 920.0;
         gui.queue_overlay_open = true;
@@ -29397,6 +29474,48 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn embedded_artwork_decodes_bounded_pictures_and_tracks_audio_changes() {
+        let fixtures =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../flux-library/tests/fixtures");
+        let tagged = fixtures.join("tagged.mp3");
+        let key = embedded_artwork_key(ArtworkOwner::Album(AlbumId::new(1)), tagged.clone());
+        let decoded = decode_artwork(&key).expect("embedded PNG decodes");
+        match decoded.handle {
+            ImageHandle::Rgba { width, height, .. } => {
+                assert!(width > 0 && height > 0);
+                assert!(width <= 512 && height <= 512);
+            }
+            _ => panic!("expected decoded RGBA artwork"),
+        }
+
+        let none = embedded_artwork_key(
+            ArtworkOwner::Album(AlbumId::new(1)),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../flux-audio/tests/fixtures/silence.mp3"),
+        );
+        assert_eq!(
+            decode_artwork(&none).err().as_deref(),
+            Some(NO_EMBEDDED_ARTWORK),
+            "a container without a picture is a quiet empty result"
+        );
+
+        use std::io::Write as _;
+
+        let dir = TempDir::new("gui-embedded-art-key");
+        let copy = dir.path().join("tagged.mp3");
+        std::fs::copy(&tagged, &copy).expect("copy fixture");
+        let before = embedded_artwork_key(ArtworkOwner::Album(AlbumId::new(1)), copy.clone());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&copy)
+            .expect("open copy")
+            .write_all(&[0])
+            .expect("append byte");
+        let after = embedded_artwork_key(ArtworkOwner::Album(AlbumId::new(1)), copy);
+        assert_ne!(before, after, "audio file changes invalidate the cache key");
     }
 
     #[test]
