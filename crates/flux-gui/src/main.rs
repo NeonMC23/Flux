@@ -25011,7 +25011,8 @@ mod tests {
             .as_ref()
             .and_then(|manager| manager.draft_offer.clone())
             .expect("draft offer");
-        assert_eq!(offer.sources, vec![source.clone()]);
+        let expected_source = std::fs::canonicalize(&source).unwrap_or_else(|_| source.clone());
+        assert_eq!(offer.sources, vec![expected_source]);
         assert_eq!(offer.candidates.len(), 1);
 
         send(&mut gui, Message::ImportDraftRestore);

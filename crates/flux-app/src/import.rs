@@ -5751,6 +5751,7 @@ mod tests {
         }
         let checked = HashSet::from([0usize]);
         let library_root = original.library_root.clone();
+        let canonical_source = original.candidates[0].source_path().to_path_buf();
         let draft = crate::ImportDraft::capture(
             &library_root,
             Some(&original),
@@ -5763,7 +5764,7 @@ mod tests {
             true,
         );
         assert_eq!(draft.candidates.len(), 1);
-        assert_eq!(draft.checked_sources, vec![source.clone()]);
+        assert_eq!(draft.checked_sources, vec![canonical_source]);
 
         let (mut restored, _progress, _cancel) =
             plan(&controller, vec![source.clone()], true, ImportStorage::Copy);
