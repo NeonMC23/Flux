@@ -24999,7 +24999,7 @@ mod tests {
         gui.persist_import_draft();
         let journal = flux_app::import_draft::draft_path_in(
             gui.import_draft_dir.as_deref().expect("dir"),
-            &root,
+            gui.controller.canonical_root().expect("canonical root"),
         );
         assert!(journal.is_file(), "the review journal is written");
 
@@ -25075,7 +25075,7 @@ mod tests {
         gui.persist_import_draft();
         let journal = flux_app::import_draft::draft_path_in(
             gui.import_draft_dir.as_deref().expect("dir"),
-            &root,
+            gui.controller.canonical_root().expect("canonical root"),
         );
         assert!(journal.is_file());
         gui.import_manager = None;
@@ -27325,7 +27325,7 @@ mod tests {
         assert_eq!(manager.selected, Some(0));
         let journal = flux_app::import_draft::draft_path_in(
             gui.import_draft_dir.as_deref().expect("dir"),
-            &root,
+            gui.controller.canonical_root().expect("canonical root"),
         );
         assert!(
             journal.is_file(),
