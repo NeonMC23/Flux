@@ -1085,9 +1085,9 @@ where
         let low = self.low.clamp(0.0, 1.0);
         let high = self.high.clamp(0.0, 1.0);
         let intensity = if self.playing {
-            0.88 + energy * 0.22
+            0.92 + energy * 0.18
         } else {
-            0.76
+            0.84
         };
 
         renderer.fill_quad(
@@ -20054,10 +20054,15 @@ impl FluxReady {
                 rows = rows.push(
                     button(
                         row![
-                                text(track.title().to_owned())
+                            container(
+                                text(truncate_label(track.title(), 34))
                                     .size(ts(12.5))
                                     .color(text_color())
-                                    .width(Length::Fill),
+                                    .wrapping(iced::widget::text::Wrapping::None),
+                            )
+                            .width(Length::FillPortion(2))
+                            .clip(true),
+                            container(
                                 text(format!(
                                     "{} · {}",
                                     display_artist(track),
@@ -20077,8 +20082,12 @@ impl FluxReady {
                                     }
                                 ))
                                 .size(ts(10.5))
-                                .color(muted_color()),
-                            ]
+                                .color(muted_color())
+                                .wrapping(iced::widget::text::Wrapping::None),
+                            )
+                            .width(Length::FillPortion(2))
+                            .clip(true),
+                        ]
                         .spacing(8),
                     )
                     .width(Length::Fill)
@@ -20150,10 +20159,14 @@ impl FluxReady {
                 .size(ts(10.5))
                 .color(muted_color())
                 .width(Length::Fixed(14.0)),
-            text(label)
-                .size(ts(11.5))
-                .color(text_color())
-                .width(Length::FillPortion(3)),
+            container(
+                text(truncate_label(&label, 34))
+                    .size(ts(11.5))
+                    .color(text_color())
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .width(Length::FillPortion(3))
+            .clip(true),
             container(bar).width(Length::FillPortion(3)),
             text(format!("{value}"))
                 .size(ts(10.5))
@@ -30125,6 +30138,15 @@ mod tests {
         assert!(
             gui.atmosphere_phase > before,
             "the idle field keeps a slow ambient drift"
+        );
+        gui.controller
+            .set_reduced_motion(true)
+            .expect("reduced motion setting");
+        let still = gui.atmosphere_phase;
+        send(&mut gui, Message::AtmosphereTick);
+        assert_eq!(
+            gui.atmosphere_phase, still,
+            "reduced motion leaves the field still"
         );
         gui.controller.shutdown();
     }
