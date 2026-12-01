@@ -24429,6 +24429,7 @@ fn reconcile_summary(report: &ReconcileReport) -> String {
 /// The default therefore prefers GL with Vulkan as a fallback on Wayland.
 /// `WGPU_BACKEND` (the wgpu-native variable) always wins; `FLUX_RENDERER`
 /// provides a product-level `auto`/`gl`/`vulkan` escape hatch.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn renderer_backend_override(
     wayland: bool,
     env_backend: Option<&str>,
