@@ -23908,10 +23908,63 @@ fn reconcile_summary(report: &ReconcileReport) -> String {
     summary
 }
 
+/// Renderer override for the current session.
+///
+/// Mesa's Vulkan Wayland surface is currently presented with an extended
+/// sRGB/linear colour space on this platform. Iced writes sRGB-encoded
+/// colours, so the compositor encodes them a second time: dark neutrals lift
+/// dramatically (for example `#0c0a10` renders near `#3c3646`), artwork
+/// desaturates and every accent turns pale. The OpenGL backend does not take
+/// that path and reproduces the token values exactly.
+///
+/// The default therefore prefers GL with Vulkan as a fallback on Wayland.
+/// `WGPU_BACKEND` (the wgpu-native variable) always wins; `FLUX_RENDERER`
+/// provides a product-level `auto`/`gl`/`vulkan` escape hatch.
+fn renderer_backend_override(
+    wayland: bool,
+    env_backend: Option<&str>,
+    flux_renderer: Option<&str>,
+) -> Option<&'static str> {
+    if env_backend.is_some_and(|value| !value.trim().is_empty()) {
+        return None;
+    }
+    match flux_renderer
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("vulkan") => Some("vulkan"),
+        Some("gl" | "gles" | "opengl") => Some("gl"),
+        Some("auto") | None => wayland.then_some("gl"),
+        _ => None,
+    }
+}
+
+fn configure_renderer() {
+    #[cfg(target_os = "linux")]
+    {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let backend = renderer_backend_override(
+            wayland,
+            std::env::var("WGPU_BACKEND").ok().as_deref(),
+            std::env::var("FLUX_RENDERER").ok().as_deref(),
+        );
+        if let Some(backend) = backend {
+            // SAFETY: this runs at the start of `main`, before the Iced/wgpu
+            // runtime starts any worker threads that could read the
+            // environment concurrently.
+            unsafe {
+                std::env::set_var("WGPU_BACKEND", backend);
+            }
+        }
+    }
+}
+
 pub fn main() -> iced::Result {
     if handle_cli() {
         return Ok(());
     }
+    configure_renderer();
     iced::daemon(Flux::boot, Flux::update, Flux::view)
         .title(Flux::title)
         .theme(flux_theme())
@@ -29518,6 +29571,38 @@ mod tests {
             .expect("append byte");
         let after = embedded_artwork_key(ArtworkOwner::Album(AlbumId::new(1)), copy);
         assert_ne!(before, after, "audio file changes invalidate the cache key");
+    }
+
+    #[test]
+    fn renderer_policy_avoids_the_vulkan_wayland_colour_shift_without_overriding_explicit_choice() {
+        assert_eq!(
+            renderer_backend_override(true, None, None),
+            Some("gl"),
+            "Wayland auto uses the GL backend that preserves sRGB tokens"
+        );
+        assert_eq!(renderer_backend_override(false, None, None), None);
+        assert_eq!(
+            renderer_backend_override(true, Some("vulkan"), None),
+            None,
+            "wgpu's own environment variable always wins"
+        );
+        assert_eq!(
+            renderer_backend_override(true, None, Some("vulkan")),
+            Some("vulkan")
+        );
+        assert_eq!(
+            renderer_backend_override(true, None, Some("GL")),
+            Some("gl")
+        );
+        assert_eq!(
+            renderer_backend_override(true, None, Some("auto")),
+            Some("gl")
+        );
+        assert_eq!(
+            renderer_backend_override(true, None, Some("not-a-backend")),
+            None,
+            "invalid values fall back to wgpu's default instead of forcing a backend"
+        );
     }
 
     #[test]

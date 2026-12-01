@@ -96,6 +96,11 @@ picture is extracted from the audio container on the artwork worker, cached by
 audio path/mtime/length, and never copied into the canonical library or written
 back to the file. Limitations are in
 [`docs/m32-embedded-artwork-fallback.md`](docs/m32-embedded-artwork-fallback.md).
+The M32 Linux Wayland default renderer also prefers GL because the current
+Vulkan surface path double-encodes sRGB colours on this Mesa/Hyprland setup,
+lifting dark surfaces and washing out accents; the measurement record and the
+`WGPU_BACKEND`/`FLUX_RENDERER` override precedence are in
+[`docs/m32-renderer-color-investigation.md`](docs/m32-renderer-color-investigation.md).
 
 Canonical schema 2 gives every Album an explicit ordered participant set in
 addition to its physical owner. Participation is independent of Track credits;

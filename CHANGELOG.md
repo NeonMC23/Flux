@@ -4,6 +4,18 @@ All notable changes to Flux are documented here. Flux uses semantic versioning
 for release artifacts while the workspace remains at `0.1.0` until the first
 authorized release.
 
+## Unreleased — M32 visual identity and renderer correction
+
+### Rendering and colour
+
+- Investigated the CachyOS “lighter/paler/pink” appearance and proved it was a
+  Vulkan Wayland surface colour-space mismatch, not theme persistence or an OS
+  appearance setting. Dark tokens (`#0c0a10`) were captured as `#3c3646` and
+  `#ff66cc` as `#ffa9e7`, matching a second sRGB encoding.
+- On Linux Wayland the GUI now starts with the GL backend unless `WGPU_BACKEND`
+  or `FLUX_RENDERER` explicitly requests another backend. GL reproduces every
+  token and artwork colour exactly. See `docs/m32-renderer-color-investigation.md`.
+
 ## Unreleased — M32 crash-safe import draft recovery
 
 ### Import reliability
