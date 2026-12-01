@@ -256,6 +256,18 @@ const SIDEBAR_WIDE: f32 = 232.0;
 const SIDEBAR_MEDIUM: f32 = 204.0;
 const SIDEBAR_COMPACT: f32 = 184.0;
 
+// Shared media-card variants. Widths adapt to the responsive grid; heights are
+// fixed so equivalent cards always align, reserve the same text lines and keep
+// their footer action in one place.
+const CARD_RADIUS: f32 = 12.0;
+const CARD_PADDING: f32 = 12.0;
+const ARTIST_CARD_HEIGHT: f32 = 226.0;
+const ALBUM_CARD_HEIGHT: f32 = 258.0;
+const TRACK_CARD_HEIGHT: f32 = 272.0;
+const DASHBOARD_CARD_HEIGHT: f32 = 172.0;
+const DASHBOARD_SECTION_HEIGHT: f32 = 196.0;
+const COLLECTION_CARD_HEIGHT: f32 = 204.0;
+
 const TRACK_PAGE_SIZE: usize = 150;
 const GROUP_PAGE_SIZE: usize = 100;
 const SEARCH_RESULT_LIMIT: usize = 20;
@@ -322,7 +334,7 @@ fn card_style(_: &Theme) -> container::Style {
         .border(Border {
             color: border_color(),
             width: 1.0,
-            radius: 12.0.into(),
+            radius: CARD_RADIUS.into(),
         })
 }
 
@@ -730,11 +742,9 @@ fn track_row_style(
         };
         button::Style {
             background: Some(background.into()),
-            text_color: text_color(),
+            text_color: if current { accent() } else { text_color() },
             border: Border {
-                color: if checked || current {
-                    accent_border()
-                } else if focused {
+                color: if focused && !checked {
                     border_color()
                 } else {
                     Color::TRANSPARENT
@@ -788,7 +798,7 @@ fn group_style(_: &Theme, status: button::Status) -> button::Style {
                 border_color()
             },
             width: 1.0,
-            radius: 10.0.into(),
+            radius: CARD_RADIUS.into(),
         },
         shadow: Shadow::default(),
         snap: true,
@@ -1004,6 +1014,223 @@ where
 
 impl<'a, Message> From<AmbientOrbs> for Element<'a, Message> {
     fn from(widget: AmbientOrbs) -> Self {
+        Self::new(widget)
+    }
+}
+
+/// Original Flux "living field" atmosphere.
+///
+/// A fixed, deterministic cloud of small luminous cells drifts through several
+/// depth layers. Audio energy opens the cloud, low-frequency energy swells it,
+/// high-frequency energy adds a restrained shimmer and peaks briefly brighten
+/// near cells. The composition is a spatial environment rather than a waveform
+/// or an orb: no cell represents a sample and no particle is created at
+/// runtime. The grid and visibility mask are bounded before drawing.
+struct LivingPixelField {
+    energy: f32,
+    peak: f32,
+    low: f32,
+    high: f32,
+    phase: f32,
+    playing: bool,
+    height: f32,
+}
+
+fn atmosphere_grid(width: f32, height: f32) -> (usize, usize) {
+    let spacing = 10.0;
+    (
+        ((width / spacing).floor() as usize).clamp(8, 112),
+        ((height / spacing).floor() as usize).clamp(3, 12),
+    )
+}
+
+fn living_cell_hash(mut value: u32) -> u32 {
+    value ^= value >> 16;
+    value = value.wrapping_mul(0x7feb_352d);
+    value ^= value >> 15;
+    value = value.wrapping_mul(0x846c_a68b);
+    value ^= value >> 16;
+    value
+}
+
+impl<Message, Theme, R> Widget<Message, Theme, R> for LivingPixelField
+where
+    R: RendererTrait,
+{
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fill, Length::Fixed(self.height))
+    }
+
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &R, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, Length::Fill, Length::Fixed(self.height))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut R,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.width <= 1.0 || bounds.height <= 1.0 {
+            return;
+        }
+        let (red, green, blue) = accent_rgb();
+        let energy = self.energy.clamp(0.0, 1.0);
+        let peak = self.peak.clamp(0.0, 1.0);
+        let low = self.low.clamp(0.0, 1.0);
+        let high = self.high.clamp(0.0, 1.0);
+        let intensity = if self.playing {
+            0.88 + energy * 0.22
+        } else {
+            0.76
+        };
+
+        renderer.fill_quad(
+            Quad {
+                bounds,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: (CARD_RADIUS - 2.0).into(),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba8(red, green, blue, 0.08 + energy * 0.08),
+                    offset: iced::Vector::ZERO,
+                    blur_radius: 20.0,
+                },
+                snap: false,
+            },
+            Color::from_rgba8(0x06, 0x08, 0x0c, 0.88),
+        );
+
+        // Two wide, very quiet accent veils establish depth without becoming a
+        // second visualizer. They move only a few pixels.
+        for band in 0..2 {
+            let band_phase = self.phase * (0.16 + band as f32 * 0.08) + band as f32 * 2.1;
+            let height = bounds.height * (0.30 + low * 0.06);
+            let y = bounds.y
+                + bounds.height * (0.28 + band as f32 * 0.30)
+                + band_phase.sin() * (3.0 + low * 5.0);
+            renderer.fill_quad(
+                Quad {
+                    bounds: Rectangle {
+                        x: bounds.x + bounds.width * 0.04,
+                        y,
+                        width: bounds.width * 0.92,
+                        height,
+                    },
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: 20.0.into(),
+                    },
+                    shadow: Shadow::default(),
+                    snap: false,
+                },
+                Color::from_rgba8(red, green, blue, 0.020 + energy * 0.020),
+            );
+        }
+
+        let (columns, rows) = atmosphere_grid(bounds.width, bounds.height);
+        let cool = mix_rgb((red, green, blue), (0x68, 0xa8, 0xff), 0.42);
+        let warm = mix_rgb((red, green, blue), (0xff, 0xff, 0xff), 0.38);
+
+        for row in 0..rows {
+            for column in 0..columns {
+                let cell = (row * columns + column) as u32;
+                let hash = living_cell_hash(cell.wrapping_mul(2_654_435_761) ^ 0x9e37_79b9);
+                let noise = (hash & 0xffff) as f32 / 65_535.0;
+                let nx = (column as f32 + 0.5) / columns as f32;
+                let ny = (row as f32 + 0.5) / rows as f32;
+                let depth = ((hash >> 8) & 0xff) as f32 / 255.0;
+                // Organic bands: a slow diagonal current decides which cells
+                // are awake, so the field never reads as a regular grid.
+                let ribbon_a =
+                    (nx * 4.6 + ny * 2.2 + self.phase * 0.18 + depth * 1.4).sin() * 0.5 + 0.5;
+                let ribbon_b = (nx * 8.2 - ny * 3.6 - self.phase * 0.11 + 1.7).sin() * 0.5 + 0.5;
+                let current = ribbon_a.powf(2.2) * 0.70 + ribbon_b.powf(4.0) * 0.30;
+                let visibility = 0.10 + current * 0.72 + energy * 0.14;
+                if noise > visibility {
+                    continue;
+                }
+                let drift = (nx * 7.0 + self.phase * 0.30 + depth * 2.4).sin();
+                let breathe = (ny * 5.0 - self.phase * 0.19 + depth * 3.1).cos();
+                let jitter = (noise - 0.5) * high * 5.0;
+                let x = bounds.x
+                    + nx * bounds.width
+                    + drift * (2.0 + depth * 7.0 + energy * 10.0)
+                    + jitter;
+                let y = bounds.y
+                    + ny * bounds.height
+                    + breathe * (1.5 + depth * 5.0 + low * 7.0)
+                    + (noise - 0.5) * 3.0;
+                let edge = ((nx - 0.5).abs() * 1.7)
+                    .max((ny - 0.5).abs() * 1.5)
+                    .min(1.0);
+                let edge_fade = (1.0 - edge * edge * 0.85).clamp(0.15, 1.0);
+                let constellation = if depth > 0.90 { 3.2 } else { 0.0 };
+                let size = 2.0 + depth * 3.2 + constellation + energy * 1.2 + peak * depth * 1.6;
+                let sparkle = (peak * depth * 0.5 + high * noise * 0.22).clamp(0.0, 0.75);
+                let alpha =
+                    (0.10 + depth * 0.24 + energy * 0.34 + sparkle * 0.25) * edge_fade * intensity;
+                let color = if depth < 0.38 {
+                    cool
+                } else if sparkle > 0.32 {
+                    warm
+                } else {
+                    (red, green, blue)
+                };
+                if depth > 0.55 && (energy + peak > 0.08 || depth > 0.90) {
+                    let glow = size * 3.4;
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: Rectangle {
+                                x: x - glow / 2.0,
+                                y: y - glow / 2.0,
+                                width: glow,
+                                height: glow,
+                            },
+                            border: Border {
+                                color: Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: (glow / 2.0).into(),
+                            },
+                            shadow: Shadow::default(),
+                            snap: false,
+                        },
+                        Color::from_rgba8(color.0, color.1, color.2, alpha * 0.18),
+                    );
+                }
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle {
+                            x: x - size / 2.0,
+                            y: y - size / 2.0,
+                            width: size,
+                            height: size,
+                        },
+                        border: Border {
+                            color: Color::TRANSPARENT,
+                            width: 0.0,
+                            radius: (size * 0.28).into(),
+                        },
+                        shadow: Shadow::default(),
+                        snap: false,
+                    },
+                    Color::from_rgba8(color.0, color.1, color.2, alpha.clamp(0.04, 0.86)),
+                );
+            }
+        }
+    }
+}
+
+impl<'a, Message> From<LivingPixelField> for Element<'a, Message> {
+    fn from(widget: LivingPixelField) -> Self {
         Self::new(widget)
     }
 }
@@ -1947,6 +2174,28 @@ fn truncate_label(value: &str, max_chars: usize) -> String {
     let mut shortened = value.chars().take(max_chars - 1).collect::<String>();
     shortened.push('…');
     shortened
+}
+
+/// One-line card text that can never paint outside its allotted width.
+///
+/// Character truncation alone is not a layout guarantee: proportional glyphs
+/// can still exceed a fixed card width. The clipping container makes overflow
+/// impossible even for unusual Unicode widths or a raised interface scale.
+fn clipped_card_text<'a>(
+    value: &str,
+    max_chars: usize,
+    size: f32,
+    color: Color,
+) -> Element<'a, Message> {
+    container(
+        text(truncate_label(value, max_chars))
+            .size(size)
+            .color(color)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .width(Length::Fill)
+    .clip(true)
+    .into()
 }
 
 fn track_list_empty_copy(
@@ -2985,6 +3234,7 @@ struct FluxReady {
     visual_low: f32,
     visual_high: f32,
     visual_phase: f32,
+    atmosphere_phase: f32,
     audio_devices: Vec<flux_app::AudioOutputDevice>,
     audio_devices_loading: bool,
     audio_devices_open: bool,
@@ -3189,6 +3439,7 @@ enum Message {
     ImportArtistEditorNameChanged(String),
     ImportArtistImageChoose,
     ImportArtistImagePicked(Result<Option<Vec<PathBuf>>, String>),
+    ImportArtistEditorImageClear,
     ImportArtistEditorSave,
     ImportArtistEditorCancel,
     ImportAlbumCreateOpen,
@@ -3200,6 +3451,7 @@ enum Message {
     ImportAlbumEditorParticipantRemove(ArtistId),
     ImportAlbumImageChoose,
     ImportAlbumImagePicked(Result<Option<Vec<PathBuf>>, String>),
+    ImportAlbumEditorImageClear,
     ImportAlbumEditorSave,
     ImportAlbumEditorCancel,
     ImportArtworkToggled,
@@ -3406,6 +3658,7 @@ enum Message {
     Tick,
     MotionTick,
     WaveTick,
+    AtmosphereTick,
     WindowResized(f32, f32),
     WindowResizedIn(window::Id, f32, f32),
     WindowCloseRequested(window::Id),
@@ -3712,6 +3965,7 @@ impl FluxReady {
             visual_low: 0.0,
             visual_high: 0.0,
             visual_phase: 0.0,
+            atmosphere_phase: 0.0,
             audio_devices: Vec::new(),
             audio_devices_loading: false,
             audio_devices_open: false,
@@ -3762,6 +4016,15 @@ impl FluxReady {
             && !self.controller.reduced_motion()
         {
             subscriptions.push(iced::time::every(WAVE_TICK).map(|_| Message::WaveTick));
+        }
+        if self.view == LibraryView::Dashboard
+            && !self.show_setup
+            && !self.library_missing
+            && !self.controller.reduced_motion()
+        {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(80)).map(|_| Message::AtmosphereTick),
+            );
         }
         Subscription::batch(subscriptions)
     }
@@ -8054,7 +8317,11 @@ impl FluxReady {
             }
             Message::ImportArtistCreateOpen => {
                 if let Some(manager) = self.import_manager.as_mut() {
-                    let name = manager.edit_artist.trim().to_owned();
+                    let name = if manager.artist_filter.trim().is_empty() {
+                        manager.edit_artist.trim().to_owned()
+                    } else {
+                        manager.artist_filter.trim().to_owned()
+                    };
                     manager.artist_editor = Some(ImportArtistEditor {
                         name,
                         image: None,
@@ -8089,6 +8356,15 @@ impl FluxReady {
                         Ok(None) => {}
                         Err(error) => editor.error = Some(error),
                     }
+                }
+            }
+            Message::ImportArtistEditorImageClear => {
+                if let Some(editor) = self
+                    .import_manager
+                    .as_mut()
+                    .and_then(|manager| manager.artist_editor.as_mut())
+                {
+                    editor.image = None;
                 }
             }
             Message::ImportArtistEditorCancel => {
@@ -8188,8 +8464,12 @@ impl FluxReady {
                     });
                     let title = selected
                         .and_then(|candidate| candidate.album())
-                        .unwrap_or_default()
-                        .to_owned();
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            let typed = manager.album_filter.trim();
+                            (!typed.is_empty()).then(|| typed.to_owned())
+                        })
+                        .unwrap_or_default();
                     let owner = selected
                         .and_then(|candidate| candidate.artist_id())
                         .or_else(|| manager.bulk_artist.as_ref().and_then(|choice| choice.id));
@@ -8284,6 +8564,15 @@ impl FluxReady {
                         Ok(None) => {}
                         Err(error) => editor.error = Some(error),
                     }
+                }
+            }
+            Message::ImportAlbumEditorImageClear => {
+                if let Some(editor) = self
+                    .import_manager
+                    .as_mut()
+                    .and_then(|manager| manager.album_editor.as_mut())
+                {
+                    editor.image = None;
                 }
             }
             Message::ImportAlbumEditorCancel => {
@@ -10678,6 +10967,16 @@ impl FluxReady {
                     }
                 }
             }
+            Message::AtmosphereTick => {
+                if !self.controller.reduced_motion() {
+                    let speed = match self.controller.player_state() {
+                        PlaybackState::Playing => 0.030 + self.visual_energy * 0.075,
+                        PlaybackState::Paused => 0.004,
+                        PlaybackState::Stopped => 0.010,
+                    };
+                    self.atmosphere_phase = (self.atmosphere_phase + speed) % 10_000.0;
+                }
+            }
             Message::WindowResizedIn(_, width, height) => {
                 return self.update(Message::WindowResized(width, height));
             }
@@ -11937,7 +12236,7 @@ impl FluxReady {
                 button(text("Clear").size(ts(11.5)))
                     .style(ghost_style)
                     .padding([5, 8])
-                    .on_press(Message::ImportArtistEditorCancel),
+                    .on_press(Message::ImportArtistEditorImageClear),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -11958,10 +12257,14 @@ impl FluxReady {
             ]
             .spacing(8),
         );
-        container(body.padding(24))
+        let dialog = container(body.padding(24))
+            .width(Length::Fixed(560.0))
+            .style(card_style);
+        container(dialog)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(card_style)
+            .center(Length::Fill)
+            .style(modal_backdrop_style)
             .into()
     }
 
@@ -12078,6 +12381,10 @@ impl FluxReady {
                     .style(ghost_style)
                     .padding([5, 8])
                     .on_press(Message::ImportAlbumImageChoose),
+                button(text("Clear").size(ts(11.5)))
+                    .style(ghost_style)
+                    .padding([5, 8])
+                    .on_press(Message::ImportAlbumEditorImageClear),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -12099,29 +12406,20 @@ impl FluxReady {
             ]
             .spacing(8),
         );
-        container(scrollable(body).height(Length::Fill))
+        let dialog = container(body)
             .padding(24)
+            .width(Length::Fixed(680.0))
+            .max_height(860.0)
+            .style(card_style);
+        container(dialog)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(card_style)
+            .center(Length::Fill)
+            .style(modal_backdrop_style)
             .into()
     }
 
     fn import_panel(&self, windowed: bool) -> Element<'_, Message> {
-        if self
-            .import_manager
-            .as_ref()
-            .is_some_and(|manager| manager.artist_editor.is_some())
-        {
-            return self.import_artist_editor_view();
-        }
-        if self
-            .import_manager
-            .as_ref()
-            .is_some_and(|manager| manager.album_editor.is_some())
-        {
-            return self.import_album_editor_view();
-        }
         let Some(manager) = self.import_manager.as_ref() else {
             return iced::widget::Space::new().into();
         };
@@ -12178,7 +12476,14 @@ impl FluxReady {
         } else {
             panel.style(import_panel_style)
         };
-        panel.into()
+        let panel: Element<'_, Message> = panel.into();
+        if manager.artist_editor.is_some() {
+            modal_stack(panel, self.import_artist_editor_view())
+        } else if manager.album_editor.is_some() {
+            modal_stack(panel, self.import_album_editor_view())
+        } else {
+            panel
+        }
     }
 
     fn import_overlay(&self) -> Element<'_, Message> {
@@ -13290,10 +13595,7 @@ impl FluxReady {
             let linked = candidate.artist_id().map(|id| self.artist_label(id));
             body = body.push(
                 text(linked.map_or_else(
-                    || {
-                        "No stable Artist selected yet. Choose an existing Artist or create one."
-                            .to_owned()
-                    },
+                    || "No Artist selected. Search below, or use + to create one.".to_owned(),
                     |name| format!("Linked Artist: {name}"),
                 ))
                 .size(ts(10.5))
@@ -13313,9 +13615,11 @@ impl FluxReady {
             });
             let mut artist_choices = all_artist_choices
                 .into_iter()
+                .filter(|choice| choice.id.is_some())
                 .filter(|choice| {
                     artist_filter.is_empty() || choice.label.to_lowercase().contains(&artist_filter)
                 })
+                .take(5)
                 .collect::<Vec<_>>();
             if let Some(selected) = &selected_artist
                 && !artist_choices.contains(selected)
@@ -13328,103 +13632,206 @@ impl FluxReady {
                         .on_input(Message::ImportArtistFilterChanged)
                         .style(input_style)
                         .width(Length::Fill),
-                    pick_list(artist_choices, selected_artist, |choice| {
-                        Message::ImportArtistPicked(Some(choice))
-                    })
-                    .placeholder("Choose existing Artist…")
-                    .text_size(10)
-                    .padding([5, 7])
-                    .style(select_style)
-                    .width(Length::Fill),
-                    button(text("Create Artist…").size(ts(10.5)))
-                        .style(accent_button_style)
-                        .padding([5, 9])
-                        .on_press(Message::ImportArtistCreateOpen),
+                    tooltip(
+                        button(icons::icon::<Message>(Icon::Add, 13.0, on_accent()))
+                            .style(accent_button_style)
+                            .padding([6, 9])
+                            .on_press(Message::ImportArtistCreateOpen),
+                        container(text("Create new Artist").size(ts(10.5)).color(text_color()))
+                            .padding([4, 7])
+                            .style(tooltip_style),
+                        tooltip::Position::Top,
+                    )
+                    .gap(4)
+                    .delay(Duration::from_millis(250)),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             );
+            if artist_choices.is_empty() {
+                body = body.push(
+                    text("No matching Artist. Use + to create one.")
+                        .size(ts(10.5))
+                        .color(muted_color()),
+                );
+            } else {
+                let mut artist_list = column![].spacing(2);
+                for choice in artist_choices {
+                    let selected = choice.id == candidate.artist_id();
+                    let label = choice.label.clone();
+                    artist_list = artist_list.push(
+                        button(
+                            row![
+                                text(truncate_label(&label, 34))
+                                    .size(ts(11.0))
+                                    .color(if selected { accent() } else { text_color() })
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .width(Length::Fill),
+                                if selected {
+                                    Element::from(icons::icon::<Message>(
+                                        Icon::Check,
+                                        12.0,
+                                        accent(),
+                                    ))
+                                } else {
+                                    Element::from(iced::widget::Space::new().width(12))
+                                },
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([4, 6])
+                        .style(nav_style(selected))
+                        .on_press(Message::ImportArtistPicked(Some(choice))),
+                    );
+                }
+                body = body.push(artist_list);
+            }
+
             body = body.push(text("ALBUM (OPTIONAL)").size(ts(9.5)).color(muted_color()));
+            let current_album = candidate.album().map(str::to_owned);
+            body = body.push(
+                text(current_album.as_deref().map_or_else(
+                    || "No Album · this Track stays standalone".to_owned(),
+                    |title| format!("Selected Album: {title}"),
+                ))
+                .size(ts(10.5))
+                .color(if current_album.is_some() {
+                    accent()
+                } else {
+                    muted_color()
+                }),
+            );
             body = body.push(
                 row![
-                    text_input("Album title, or leave empty", &manager.edit_album)
-                        .on_input(Message::ImportAlbumChanged)
-                        .style(input_style)
-                        .width(Length::Fill),
-                    button(text("No Album").size(ts(10.5)))
-                        .style(ghost_style)
-                        .padding([5, 7])
-                        .on_press(Message::ImportAlbumChanged(String::new())),
-                    button(text("Create Album…").size(ts(10.5)))
-                        .style(accent_button_style)
-                        .padding([5, 9])
-                        .on_press(Message::ImportAlbumCreateOpen),
-                ]
-                .spacing(6),
-            );
-            let all_album_choices = self.import_album_choices(candidate);
-            if !all_album_choices.is_empty() {
-                let album_filter = manager.album_filter.trim().to_lowercase();
-                body = body.push(
-                    text_input("Filter albums…", &manager.album_filter)
+                    text_input("Search Albums…", &manager.album_filter)
                         .on_input(Message::ImportAlbumFilterChanged)
                         .style(input_style)
                         .width(Length::Fill),
-                );
-                let selected_album = candidate
-                    .album()
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
-                    .and_then(|title| {
-                        let normalized = title.to_lowercase();
-                        candidate.artist_id().and_then(|owner| {
-                            self.controller
-                                .albums_owned_by(owner)
-                                .into_iter()
-                                .find(|album| {
-                                    self.controller.album(*album).is_some_and(|album| {
-                                        album.title.trim().to_lowercase() == normalized
-                                    })
+                    tooltip(
+                        button(icons::icon::<Message>(Icon::Add, 13.0, on_accent()))
+                            .style(accent_button_style)
+                            .padding([6, 9])
+                            .on_press(Message::ImportAlbumCreateOpen),
+                        container(text("Create new Album").size(ts(10.5)).color(text_color()))
+                            .padding([4, 7])
+                            .style(tooltip_style),
+                        tooltip::Position::Top,
+                    )
+                    .gap(4)
+                    .delay(Duration::from_millis(250)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+            let all_album_choices = self.import_album_choices(candidate);
+            let album_filter = manager.album_filter.trim().to_lowercase();
+            let selected_album = candidate
+                .album()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .and_then(|title| {
+                    let normalized = title.to_lowercase();
+                    candidate.artist_id().and_then(|owner| {
+                        self.controller
+                            .albums_owned_by(owner)
+                            .into_iter()
+                            .find(|album| {
+                                self.controller.album(*album).is_some_and(|album| {
+                                    album.title.trim().to_lowercase() == normalized
                                 })
-                        })
+                            })
                     })
-                    .and_then(|id| {
-                        all_album_choices
-                            .iter()
-                            .find(|choice| choice.id == id)
-                            .cloned()
-                    });
-                let mut album_choices = all_album_choices
-                    .into_iter()
-                    .filter(|choice| {
-                        album_filter.is_empty()
-                            || choice.label.to_lowercase().contains(&album_filter)
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(selected) = &selected_album
-                    && !album_choices.contains(selected)
-                {
-                    album_choices.insert(0, selected.clone());
-                }
-                if !album_choices.is_empty() {
-                    body = body.push(
-                        pick_list(album_choices, selected_album, |choice| {
-                            Message::ImportAlbumPicked(Some(choice))
-                        })
-                        .placeholder("Choose existing Album…")
-                        .text_size(10)
-                        .padding([5, 7])
-                        .style(select_style)
-                        .width(Length::Fill),
-                    );
-                } else {
-                    body = body.push(
-                        text("No Album matches that filter.")
-                            .size(ts(10.5))
-                            .color(muted_color()),
-                    );
-                }
+                })
+                .and_then(|id| {
+                    all_album_choices
+                        .iter()
+                        .find(|choice| choice.id == id)
+                        .cloned()
+                });
+            let mut album_choices = all_album_choices
+                .into_iter()
+                .filter(|choice| {
+                    album_filter.is_empty() || choice.label.to_lowercase().contains(&album_filter)
+                })
+                .take(5)
+                .collect::<Vec<_>>();
+            let no_matching_album = album_choices.is_empty();
+            if let Some(selected) = &selected_album
+                && !album_choices.contains(selected)
+            {
+                album_choices.insert(0, selected.clone());
             }
+            let mut album_list = column![].spacing(2);
+            let no_album_selected = current_album.is_none();
+            album_list = album_list.push(
+                button(
+                    row![
+                        text("No Album · standalone Track")
+                            .size(ts(11.0))
+                            .color(if no_album_selected {
+                                accent()
+                            } else {
+                                text_color()
+                            })
+                            .width(Length::Fill),
+                        if no_album_selected {
+                            Element::from(icons::icon::<Message>(Icon::Check, 12.0, accent()))
+                        } else {
+                            Element::from(iced::widget::Space::new().width(12))
+                        },
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([4, 6])
+                .style(nav_style(no_album_selected))
+                .on_press(Message::ImportAlbumChanged(String::new())),
+            );
+            for choice in album_choices {
+                let selected = selected_album
+                    .as_ref()
+                    .is_some_and(|selected| selected.id == choice.id);
+                let label = choice.label.clone();
+                album_list = album_list.push(
+                    button(
+                        row![
+                            text(truncate_label(&label, 38))
+                                .size(ts(11.0))
+                                .color(if selected { accent() } else { text_color() })
+                                .wrapping(iced::widget::text::Wrapping::None)
+                                .width(Length::Fill),
+                            if selected {
+                                Element::from(icons::icon::<Message>(Icon::Check, 12.0, accent()))
+                            } else {
+                                Element::from(iced::widget::Space::new().width(12))
+                            },
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(nav_style(selected))
+                    .on_press(Message::ImportAlbumPicked(Some(choice))),
+                );
+            }
+            if no_matching_album {
+                album_list = album_list.push(
+                    text(if !manager.album_filter.trim().is_empty() {
+                        "No matching Album. Use + to create one."
+                    } else if candidate.artist_id().is_none() {
+                        "Select an Artist to list their Albums, or use + to create one."
+                    } else {
+                        "No existing Albums yet. Use + to create one."
+                    })
+                    .size(ts(10.5))
+                    .color(muted_color()),
+                );
+            }
+            body = body.push(album_list);
         }
 
         body = body.push(expand_button(
@@ -16645,55 +17052,38 @@ impl FluxReady {
                 };
                 let avatar: Element<'_, Message> = match artist_id {
                     Some(id) => self.artist_avatar(id, 128.0),
-                    None => fallback_artwork(96.0, Icon::Artists),
+                    None => fallback_artwork(128.0, Icon::Artists),
                 };
                 let open_key = key.clone();
-                let mut body = column![
+                grid_row = grid_row.push(
                     button(
                         column![
                             container(avatar).width(Length::Fill).center_x(Length::Fill),
-                            text(truncate_label(&display_name, 26))
-                                .size(ts(FONT_TITLE))
-                                .color(text_color())
-                                .wrapping(iced::widget::text::Wrapping::None)
-                                .width(Length::Fill),
-                            text(truncate_label(&subtitle, 30))
+                            clipped_card_text(&display_name, 22, ts(FONT_TITLE), text_color()),
+                            clipped_card_text(&subtitle, 28, ts(FONT_LABEL), muted_color()),
+                            iced::widget::Space::new().height(Length::Fill),
+                            row![
+                                text(if artist_id.is_some() {
+                                    "Open artist"
+                                } else {
+                                    "Review tracks"
+                                })
                                 .size(ts(FONT_LABEL))
                                 .color(muted_color())
-                                .wrapping(iced::widget::text::Wrapping::None)
                                 .width(Length::Fill),
+                                icons::icon::<Message>(Icon::Forward, 13.0, muted_color()),
+                            ]
+                            .align_y(Alignment::Center),
                         ]
                         .spacing(7)
-                        .width(Length::Fill),
+                        .width(Length::Fill)
+                        .height(Length::Fill),
                     )
-                    .width(Length::Fill)
-                    .padding(0)
-                    .style(ghost_style)
+                    .width(Length::FillPortion(1))
+                    .height(Length::Fixed(ts(ARTIST_CARD_HEIGHT)))
+                    .padding(CARD_PADDING)
+                    .style(group_style)
                     .on_press(Message::SelectGroup(Some(open_key))),
-                ]
-                .spacing(7)
-                .width(Length::Fill);
-                body = body.push(
-                    row![
-                        iced::widget::Space::new().width(Length::Fill),
-                        button(text("Play").size(ts(FONT_LABEL)))
-                            .style(accent_button_style)
-                            .padding([4, 9])
-                            .on_press_maybe(
-                                (*count > 0)
-                                    .then_some(artist_id)
-                                    .flatten()
-                                    .map(Message::PlayArtist),
-                            ),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                );
-                grid_row = grid_row.push(
-                    container(body)
-                        .width(Length::FillPortion(1))
-                        .padding(10)
-                        .style(card_style),
                 );
             }
             for _ in chunk.len()..columns {
@@ -16734,23 +17124,42 @@ impl FluxReady {
                 let (_, raw) = album_key_parts(key);
                 let album_id = raw.parse::<u64>().ok().map(AlbumId::new);
                 let Some(album_id) = album_id else {
-                    let card = container(
-                        column![
-                            icon_tile(Icon::Albums, 150.0, surface_hi_color(), muted_color()),
-                            text("Standalone tracks")
-                                .size(ts(FONT_TITLE))
-                                .color(text_color()),
-                            text(pluralize(*count, "track"))
-                                .size(ts(FONT_LABEL))
-                                .color(muted_color()),
-                        ]
-                        .spacing(7)
-                        .width(Length::Fill),
-                    )
-                    .width(Length::FillPortion(1))
-                    .padding(10)
-                    .style(card_style);
-                    grid_row = grid_row.push(card);
+                    grid_row = grid_row.push(
+                        button(
+                            column![
+                                icon_tile(Icon::Albums, 150.0, surface_hi_color(), muted_color()),
+                                clipped_card_text(
+                                    "Standalone tracks",
+                                    24,
+                                    ts(FONT_TITLE),
+                                    text_color()
+                                ),
+                                clipped_card_text(
+                                    &format!("{} · no Album", pluralize(*count, "track")),
+                                    28,
+                                    ts(FONT_LABEL),
+                                    muted_color(),
+                                ),
+                                iced::widget::Space::new().height(Length::Fill),
+                                row![
+                                    text("Review tracks")
+                                        .size(ts(FONT_LABEL))
+                                        .color(muted_color())
+                                        .width(Length::Fill),
+                                    icons::icon::<Message>(Icon::Forward, 13.0, muted_color()),
+                                ]
+                                .align_y(Alignment::Center),
+                            ]
+                            .spacing(7)
+                            .width(Length::Fill)
+                            .height(Length::Fill),
+                        )
+                        .width(Length::FillPortion(1))
+                        .height(Length::Fixed(ts(ALBUM_CARD_HEIGHT)))
+                        .padding(CARD_PADDING)
+                        .style(group_style)
+                        .on_press(Message::SelectGroup(Some(key.clone()))),
+                    );
                     continue;
                 };
                 let Some(album) = self.controller.album(album_id) else {
@@ -16768,7 +17177,7 @@ impl FluxReady {
                     owner
                 };
                 let open_key = key.clone();
-                let body = column![
+                grid_row = grid_row.push(
                     button(
                         column![
                             container(
@@ -16776,46 +17185,32 @@ impl FluxReady {
                             )
                             .width(Length::Fill)
                             .center_x(Length::Fill),
-                            text(truncate_label(&album.title, 32))
-                                .size(ts(FONT_TITLE))
-                                .color(text_color())
-                                .width(Length::Fill),
-                            text(relation)
+                            clipped_card_text(&album.title, 24, ts(FONT_TITLE), text_color()),
+                            clipped_card_text(&relation, 28, ts(FONT_LABEL), muted_color()),
+                            iced::widget::Space::new().height(Length::Fill),
+                            row![
+                                text(format!(
+                                    "{} · {}",
+                                    release_type_label(album.release_type),
+                                    pluralize(*count, "track")
+                                ))
                                 .size(ts(FONT_LABEL))
                                 .color(muted_color())
                                 .width(Length::Fill),
+                                icons::icon::<Message>(Icon::Forward, 13.0, muted_color()),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
                         ]
                         .spacing(7)
-                        .width(Length::Fill),
+                        .width(Length::Fill)
+                        .height(Length::Fill),
                     )
-                    .width(Length::Fill)
-                    .padding(0)
-                    .style(ghost_style)
+                    .width(Length::FillPortion(1))
+                    .height(Length::Fixed(ts(ALBUM_CARD_HEIGHT)))
+                    .padding(CARD_PADDING)
+                    .style(group_style)
                     .on_press(Message::SelectGroup(Some(open_key))),
-                    row![
-                        text(format!(
-                            "{} · {}",
-                            release_type_label(album.release_type),
-                            pluralize(*count, "track")
-                        ))
-                        .size(ts(FONT_LABEL))
-                        .color(muted_color())
-                        .width(Length::Fill),
-                        button(text("Play").size(ts(FONT_LABEL)))
-                            .style(accent_button_style)
-                            .padding([4, 9])
-                            .on_press_maybe((*count > 0).then_some(Message::PlayAlbum(album_id))),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(7)
-                .width(Length::Fill);
-                grid_row = grid_row.push(
-                    container(body)
-                        .width(Length::FillPortion(1))
-                        .padding(10)
-                        .style(card_style),
                 );
             }
             for _ in chunk.len()..columns {
@@ -19805,32 +20200,46 @@ impl FluxReady {
         .into()
     }
 
+    fn media_card_width(&self) -> f32 {
+        if self.window_width < 1_120.0 {
+            156.0
+        } else {
+            176.0
+        }
+    }
+
     fn dashboard_media_card(&self, id: TrackId) -> Element<'_, Message> {
         let Some(track) = self.controller.track(id) else {
             return iced::widget::Space::new().height(0).into();
         };
         let album = self.controller.track_album_id(id);
+        let duration = self
+            .controller
+            .track_duration_hint(id)
+            .map(format_duration)
+            .unwrap_or_else(|| "--:--".to_owned());
         button(
             column![
-                self.track_artwork(id, album, 84.0, ContentFit::Cover),
-                text(track.title())
-                    .size(ts(FONT_BODY))
-                    .color(text_color())
-                    .width(Length::Fill),
-                text(display_artist(track))
-                    .size(ts(FONT_LABEL))
-                    .color(muted_color())
-                    .width(Length::Fill),
+                container(self.track_artwork(id, album, 84.0, ContentFit::Cover))
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+                clipped_card_text(track.title(), 22, ts(FONT_BODY), text_color()),
+                clipped_card_text(&display_artist(track), 24, ts(FONT_LABEL), muted_color()),
+                iced::widget::Space::new().height(Length::Fill),
+                row![
+                    text(duration).size(ts(FONT_LABEL)).color(muted_color()),
+                    iced::widget::Space::new().width(Length::Fill),
+                    icons::icon::<Message>(Icon::Play, 12.0, accent()),
+                ]
+                .align_y(Alignment::Center),
             ]
             .spacing(GAP_XS)
-            .width(Length::Fill),
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
-        .width(Length::Fixed(if self.window_width < 1_120.0 {
-            156.0
-        } else {
-            176.0
-        }))
-        .padding(9)
+        .width(Length::Fixed(self.media_card_width()))
+        .height(Length::Fixed(ts(DASHBOARD_CARD_HEIGHT)))
+        .padding(10)
         .style(group_style)
         .on_press(Message::PlayTrack(id))
         .into()
@@ -19851,6 +20260,8 @@ impl FluxReady {
             .spacing(2),
         )
         .padding(GAP_MD)
+        .width(Length::FillPortion(1))
+        .height(Length::Fixed(ts(DASHBOARD_SECTION_HEIGHT)))
         .style(card_style)
         .into()
     }
@@ -20276,10 +20687,8 @@ impl FluxReady {
                             text(collection.label())
                                 .size(ts(FONT_TITLE))
                                 .color(text_color()),
-                            text(subtitle)
-                                .size(ts(FONT_META))
-                                .color(muted_color())
-                                .width(Length::Fill),
+                            clipped_card_text(&subtitle, 56, ts(FONT_META), muted_color()),
+                            iced::widget::Space::new().height(Length::Fill),
                             row![
                                 text(format!("{} tracks", ids.len()))
                                     .size(ts(FONT_LABEL))
@@ -20291,9 +20700,11 @@ impl FluxReady {
                         ]
                         .spacing(8)
                         .width(Length::Fill)
+                        .height(Length::Fill)
                         .padding(12),
                     )
                     .width(Length::FillPortion(1))
+                    .height(Length::Fixed(ts(COLLECTION_CARD_HEIGHT)))
                     .style(group_style)
                     .on_press(Message::CollectionSelect(*collection)),
                 );
@@ -20381,6 +20792,17 @@ impl FluxReady {
                 row![
                     self.artist_artwork(artist_id, 132.0),
                     header,
+                    button(
+                        row![
+                            icons::icon::<Message>(Icon::Play, 12.0, on_accent()),
+                            text("Play artist").size(ts(FONT_LABEL)).color(on_accent()),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .style(accent_button_style)
+                    .padding([7, 10])
+                    .on_press_maybe((!tracks.is_empty()).then_some(Message::PlayArtist(artist_id))),
                     button(
                         row![
                             icons::icon::<Message>(Icon::Edit, 13.0, muted_color()),
@@ -20663,22 +21085,25 @@ impl FluxReady {
                 container(self.album_artwork(Some(album_id), 124.0, ContentFit::Cover))
                     .width(Length::Fill)
                     .center_x(Length::Fill),
-                text(truncate_label(&album.title, 26))
-                    .size(ts(FONT_TITLE))
-                    .color(text_color()),
-                text(format!(
-                    "{} · {}",
-                    relation,
-                    pluralize(album.track_order.len(), "track")
-                ))
-                .size(ts(FONT_LABEL))
-                .color(muted_color()),
+                clipped_card_text(&album.title, 22, ts(FONT_TITLE), text_color()),
+                clipped_card_text(
+                    &format!(
+                        "{} · {}",
+                        relation,
+                        pluralize(album.track_order.len(), "track")
+                    ),
+                    28,
+                    ts(FONT_LABEL),
+                    muted_color(),
+                ),
             ]
             .spacing(5)
             .width(Length::Fill)
+            .height(Length::Fill)
             .padding(8),
         )
         .width(Length::FillPortion(1))
+        .height(Length::Fixed(ts(190.0)))
         .style(group_style)
         .on_press(Message::OpenAlbum(album_id))
         .into()
@@ -21276,7 +21701,11 @@ impl FluxReady {
                 ]
                 .align_y(Alignment::Center);
                 footer = footer.push(icons::icon::<Message>(
-                    Icon::Favorite,
+                    if favorite {
+                        Icon::FavoriteFilled
+                    } else {
+                        Icon::Favorite
+                    },
                     11.0,
                     if favorite { accent() } else { muted_color() },
                 ));
@@ -21289,28 +21718,34 @@ impl FluxReady {
                             container(self.track_artwork(*id, album, 150.0, ContentFit::Cover,))
                                 .width(Length::Fill)
                                 .center_x(Length::Fill),
-                            text(truncate_label(track.title(), 34))
-                                .size(ts(FONT_TITLE))
-                                .color(if playing { accent() } else { text_color() })
-                                .wrapping(iced::widget::text::Wrapping::None)
-                                .width(Length::Fill),
-                            text(truncate_label(&display_artist(track), 32))
-                                .size(ts(FONT_META))
-                                .color(muted_color())
-                                .wrapping(iced::widget::text::Wrapping::None)
-                                .width(Length::Fill),
-                            text(truncate_label(&display_album(track), 32))
-                                .size(ts(FONT_LABEL))
-                                .color(muted_color())
-                                .wrapping(iced::widget::text::Wrapping::None)
-                                .width(Length::Fill),
+                            clipped_card_text(
+                                track.title(),
+                                24,
+                                ts(FONT_TITLE),
+                                if playing { accent() } else { text_color() },
+                            ),
+                            clipped_card_text(
+                                &display_artist(track),
+                                24,
+                                ts(FONT_META),
+                                muted_color()
+                            ),
+                            clipped_card_text(
+                                &display_album(track),
+                                24,
+                                ts(FONT_LABEL),
+                                muted_color()
+                            ),
+                            iced::widget::Space::new().height(Length::Fill),
                             footer,
                         ]
                         .spacing(5)
                         .width(Length::Fill)
+                        .height(Length::Fill)
                         .padding(9),
                     )
                     .width(Length::FillPortion(1))
+                    .height(Length::Fixed(ts(TRACK_CARD_HEIGHT)))
                     .style(track_card_style(selected, playing))
                     .on_press(Message::PlayTrack(*id)),
                 );
@@ -22694,54 +23129,63 @@ impl FluxReady {
     }
 
     fn dashboard_atmosphere(&self) -> Element<'_, Message> {
-        if self.controller.reduced_motion() {
-            return iced::widget::Space::new().height(Length::Fixed(0.0)).into();
-        }
         let mode = self.controller.visualizer();
-        let visual: Element<'_, Message> = match mode {
-            VisualizerMode::Wave => FlowOscilloscope {
-                samples: self.scope.samples(),
-                height: 96.0,
+        let reduced = self.controller.reduced_motion();
+        let playing = self.controller.player_state() == PlaybackState::Playing;
+        let status = if reduced {
+            "still".to_owned()
+        } else {
+            match self.controller.player_state() {
+                PlaybackState::Playing => {
+                    format!("{:.0}%", (self.visual_energy * 100.0).clamp(0.0, 100.0))
+                }
+                PlaybackState::Paused => "paused".to_owned(),
+                PlaybackState::Stopped => "ambient".to_owned(),
             }
-            .into(),
-            VisualizerMode::Orbs => AmbientOrbs {
-                energy: self.visual_energy,
-                low: self.visual_low,
-                phase: self.visual_phase,
-                height: 96.0,
-            }
-            .into(),
-            VisualizerMode::PixelWave => PixelWave {
-                samples: self.scope.samples(),
-                energy: self.visual_energy,
-                phase: self.visual_phase,
-                height: 96.0,
-            }
-            .into(),
         };
+        let visual: Element<'_, Message> = LivingPixelField {
+            energy: if playing { self.visual_energy } else { 0.0 },
+            peak: if playing { self.visual_peak } else { 0.0 },
+            low: if playing { self.visual_low } else { 0.0 },
+            high: if playing { self.visual_high } else { 0.0 },
+            phase: self.atmosphere_phase,
+            playing,
+            height: 132.0,
+        }
+        .into();
         container(
             column![
                 row![
-                    text("AUDIO ATMOSPHERE")
+                    column![
+                        text("AUDIO ATMOSPHERE")
+                            .size(ts(FONT_LABEL))
+                            .color(accent()),
+                        text("Living field · an original Flux environment, not a waveform")
+                            .size(ts(FONT_LABEL))
+                            .color(muted_color()),
+                    ]
+                    .spacing(1)
+                    .width(Length::Fill),
+                    column![
+                        text("LIVING FIELD")
+                            .size(ts(FONT_LABEL))
+                            .color(text_color()),
+                        text(format!(
+                            "{} · player {}",
+                            status,
+                            mode.label().to_lowercase()
+                        ))
                         .size(ts(FONT_LABEL))
-                        .color(accent()),
-                    iced::widget::Space::new().width(Length::Fill),
-                    text(mode.label()).size(ts(FONT_LABEL)).color(muted_color()),
-                    text(
-                        if self.controller.player_state() == PlaybackState::Playing {
-                            format!("{:.0}%", (self.visual_energy * 100.0).clamp(0.0, 100.0))
-                        } else {
-                            "idle".to_owned()
-                        }
-                    )
-                    .size(ts(FONT_LABEL))
-                    .color(muted_color()),
+                        .color(muted_color()),
+                    ]
+                    .spacing(1)
+                    .align_x(Alignment::End),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
                 visual,
             ]
-            .spacing(6),
+            .spacing(8),
         )
         .padding(GAP_MD)
         .width(Length::Fill)
@@ -23171,13 +23615,15 @@ fn track_card_style(
             ),
             text_color: text_color(),
             border: Border {
-                color: if selected || current {
+                color: if selected {
+                    Color::TRANSPARENT
+                } else if current || hovered {
                     accent_border()
                 } else {
                     border_color()
                 },
                 width: 1.0,
-                radius: 12.0.into(),
+                radius: CARD_RADIUS.into(),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -23366,14 +23812,15 @@ fn track_row<'a>(
         .unwrap_or_else(|| "--:--".to_owned());
     let playable = is_track_playable(track);
 
-    let mut title = row![
-        text(truncate_label(track.title(), if compact { 44 } else { 58 }))
+    let title_text = container(
+        text(truncate_label(track.title(), if compact { 40 } else { 58 }))
             .size(ts(FONT_TITLE))
             .color(title_color)
-            .wrapping(iced::widget::text::Wrapping::None)
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .width(Length::Fill)
+    .clip(true);
+    let mut title = row![title_text].spacing(8).align_y(Alignment::Center);
     match state.resource {
         Some(TrackResourceBadge::Missing) => {
             title = title.push(text("missing").size(ts(10.5)).color(DANGER));
@@ -23398,10 +23845,14 @@ fn track_row<'a>(
         artwork,
         column![
             title,
-            text(truncate_label(credits, if compact { 48 } else { 64 }))
-                .size(ts(FONT_META))
-                .color(muted_color())
-                .wrapping(iced::widget::text::Wrapping::None),
+            container(
+                text(truncate_label(credits, if compact { 44 } else { 64 }))
+                    .size(ts(FONT_META))
+                    .color(muted_color())
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true),
         ]
         .spacing(2)
         .width(Length::FillPortion(if compact { 8 } else { 5 })),
@@ -23411,11 +23862,14 @@ fn track_row<'a>(
     let mut content = content;
     if !compact {
         content = content.push(
-            text(truncate_label(&display_album(track), 38))
-                .size(ts(FONT_META))
-                .color(muted_color())
-                .wrapping(iced::widget::text::Wrapping::None)
-                .width(Length::FillPortion(4)),
+            container(
+                text(truncate_label(&display_album(track), 38))
+                    .size(ts(FONT_META))
+                    .color(muted_color())
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .width(Length::FillPortion(4))
+            .clip(true),
         );
         let rating: Element<'a, Message> = match state.rating {
             Some(rating) => row![
@@ -23470,7 +23924,11 @@ fn track_row<'a>(
         .style(track_row_style(state.checked, state.focused, is_current))
         .on_press(Message::PlayTrack(id));
     let favorite = button(icons::icon::<Message>(
-        Icon::Favorite,
+        if state.favorite {
+            Icon::FavoriteFilled
+        } else {
+            Icon::Favorite
+        },
         13.0,
         if state.favorite {
             accent()
@@ -24266,6 +24724,7 @@ mod tests {
             visual_low: 0.0,
             visual_high: 0.0,
             visual_phase: 0.0,
+            atmosphere_phase: 0.0,
             audio_devices: Vec::new(),
             audio_devices_loading: false,
             audio_devices_open: false,
@@ -25051,6 +25510,42 @@ mod tests {
             ImportUiStage::Completed,
             "retry after fixing the baseline succeeds without redoing organization"
         );
+        gui.controller.shutdown();
+    }
+
+    #[test]
+    fn import_entity_editors_clear_images_without_cancelling_creation() {
+        let dir = TempDir::new("gui-import-editor-clear");
+        let root = dir.path().join("library");
+        let mut gui = open_canonical_gui(&dir, &root);
+        let source = dir.path().join("source/track.wav");
+        std::fs::create_dir_all(source.parent().expect("parent")).expect("dirs");
+        std::fs::write(&source, minimal_wav()).expect("wav");
+        let plan = prepare_import_plan(
+            gui_import_request(&gui, vec![source]),
+            Arc::new(Mutex::new(ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        send(&mut gui, Message::ImportOpen);
+        send(&mut gui, Message::ImportPlanReady(0, 0, Box::new(plan)));
+        send(&mut gui, Message::ImportArtistCreateOpen);
+        let manager = gui.import_manager.as_mut().expect("manager");
+        let editor = manager.artist_editor.as_mut().expect("artist editor");
+        editor.image = Some(dir.path().join("portrait.png"));
+        send(&mut gui, Message::ImportArtistEditorImageClear);
+        let manager = gui.import_manager.as_ref().expect("manager");
+        let editor = manager.artist_editor.as_ref().expect("editor stays open");
+        assert!(editor.image.is_none(), "clear removes only the image");
+
+        send(&mut gui, Message::ImportArtistEditorCancel);
+        send(&mut gui, Message::ImportAlbumCreateOpen);
+        let manager = gui.import_manager.as_mut().expect("manager");
+        let editor = manager.album_editor.as_mut().expect("album editor");
+        editor.image = Some(dir.path().join("cover.png"));
+        send(&mut gui, Message::ImportAlbumEditorImageClear);
+        let manager = gui.import_manager.as_ref().expect("manager");
+        let editor = manager.album_editor.as_ref().expect("editor stays open");
+        assert!(editor.image.is_none(), "clear removes only the image");
         gui.controller.shutdown();
     }
 
@@ -29599,6 +30094,34 @@ mod tests {
             .expect("append byte");
         let after = embedded_artwork_key(ArtworkOwner::Album(AlbumId::new(1)), copy);
         assert_ne!(before, after, "audio file changes invalidate the cache key");
+    }
+
+    #[test]
+    fn atmosphere_grid_and_hash_are_bounded_and_deterministic() {
+        let (columns, rows) = atmosphere_grid(1_800.0, 132.0);
+        assert!(columns <= 112 && rows <= 12);
+        assert_eq!((columns, rows), atmosphere_grid(1_800.0, 132.0));
+        assert_eq!(atmosphere_grid(10.0, 10.0), (8, 3));
+        assert!(columns * rows <= 112 * 12, "cell work is bounded");
+        assert_eq!(living_cell_hash(42), living_cell_hash(42));
+        assert_ne!(living_cell_hash(42), living_cell_hash(43));
+    }
+
+    #[test]
+    fn atmosphere_phase_advances_while_idle() {
+        let dir = TempDir::new("gui-atmosphere-tick");
+        let mut gui = gui(&dir);
+        gui.show_setup = false;
+        gui.library_missing = false;
+        gui.view = LibraryView::Dashboard;
+        let before = gui.atmosphere_phase;
+        send(&mut gui, Message::AtmosphereTick);
+        send(&mut gui, Message::AtmosphereTick);
+        assert!(
+            gui.atmosphere_phase > before,
+            "the idle field keeps a slow ambient drift"
+        );
+        gui.controller.shutdown();
     }
 
     #[test]

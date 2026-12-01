@@ -4,6 +4,49 @@ All notable changes to Flux are documented here. Flux uses semantic versioning
 for release artifacts while the workspace remains at `0.1.0` until the first
 authorized release.
 
+## Unreleased — M33 visual identity and interaction overhaul
+
+### Colour and theme
+
+- Corrected the CachyOS colour shift by preferring the GL renderer on Linux
+  Wayland; the Vulkan surface double-encoded sRGB and lifted every dark token.
+  `WGPU_BACKEND` and `FLUX_RENDERER` remain explicit overrides.
+- Derived button hover/pressed shades, transport and slider active states from
+  the active accent. Removed fixed Flux Pink from accent interaction states.
+- Verified Amber across buttons, navigation, progress, transport and sliders.
+
+### Cards, lists and favourites
+
+- Added shared card variants with fixed heights, shared radius/padding,
+  full-surface hover, clipped one-line text and reserved footer alignment.
+- Artist and Album cards are now fully clickable; Play moved to detail pages.
+- Dashboard media cards and sections have consistent dimensions and no text
+  bleed into adjacent cards.
+- Track list selection is a tinted surface instead of a harsh full outline.
+- Added a solid filled favourite heart tinted by the active accent.
+
+### Import
+
+- Replaced the mixed Artist/Album creation controls with a search field, direct
+  result rows and a compact adjacent `+`.
+- Artist and Album creation now open centred modal dialogs over the review.
+- Creation pre-fills from the current search/proposal; Cancel preserves the
+  selection and draft; image Clear no longer cancels the editor.
+
+### Audio Atmosphere
+
+- Replaced the reused Home visualizer with an original Living Field environment:
+  bounded deterministic cells, organic ribbons, depth layers, cool/warm accent
+  mixing, energy/low/high/peak response and idle ambient drift.
+- Added a separate 80 ms atmosphere phase, pause/stop behaviour and Reduced
+  Motion stillness. Rendering remains outside the audio callback and allocates
+  no particles at runtime.
+
+### Documentation
+
+- Added `docs/m33-visual-overhaul.md` with the audit matrix, design rules,
+  Living Field architecture and remaining validation.
+
 ## Unreleased — M32 visual identity and renderer correction
 
 ### Rendering and colour

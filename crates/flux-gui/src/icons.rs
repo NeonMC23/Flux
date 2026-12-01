@@ -38,6 +38,7 @@ pub enum Icon {
     RepeatOne,
     Shuffle,
     Favorite,
+    FavoriteFilled,
     More,
     Close,
     Add,
@@ -95,6 +96,7 @@ impl Icon {
             Self::RepeatOne => include_bytes!("../assets/icons/repeat-1.svg"),
             Self::Shuffle => include_bytes!("../assets/icons/shuffle.svg"),
             Self::Favorite => include_bytes!("../assets/icons/heart.svg"),
+            Self::FavoriteFilled => include_bytes!("../assets/icons/heart-filled.svg"),
             Self::More => include_bytes!("../assets/icons/ellipsis.svg"),
             Self::Close => include_bytes!("../assets/icons/x.svg"),
             Self::Add => include_bytes!("../assets/icons/plus.svg"),
@@ -164,6 +166,18 @@ pub fn icon<'a, Message: 'a>(kind: Icon, size: f32, color: Color) -> Element<'a,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filled_favorite_is_a_solid_distinct_variant() {
+        let outline = Icon::Favorite.bytes();
+        let filled = Icon::FavoriteFilled.bytes();
+        assert_ne!(outline, filled);
+        assert!(
+            std::str::from_utf8(filled)
+                .expect("svg source")
+                .contains(r#"fill="currentColor""#)
+        );
+    }
 
     #[test]
     fn tinted_brand_keeps_geometry_and_applies_the_accent() {
