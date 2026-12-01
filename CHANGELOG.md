@@ -13,6 +13,8 @@ authorized release.
   `WGPU_BACKEND` and `FLUX_RENDERER` remain explicit overrides.
 - Derived button hover/pressed shades, transport and slider active states from
   the active accent. Removed fixed Flux Pink from accent interaction states.
+- Placeholder artwork/initial tiles now mix the active accent with neutral
+  targets instead of using a fixed pink/violet palette.
 - Verified Amber across buttons, navigation, progress, transport and sliders.
 
 ### Cards, lists and favourites

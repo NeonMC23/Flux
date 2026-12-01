@@ -33,6 +33,9 @@ precedence and limitations live in
 - Text on a solid accent uses the shared `on_accent()` token.
 - Navigation, selection, checked rows, progress bars, focus borders, icons,
   sliders, menus and popovers read the same runtime accent.
+- Placeholder artwork tiles for groups and lyrics are mixed from the active
+  accent with neutral/cool/warm targets, removing the fixed pink/violet palette
+  that could leak into an Amber or Teal session.
 - The amber preset was captured at exactly `#f6c15f` on buttons, transport,
   progress and slider rails; no fixed pink remained in those surfaces.
 

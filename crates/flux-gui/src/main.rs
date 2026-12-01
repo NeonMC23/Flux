@@ -1767,18 +1767,23 @@ fn display_folder(track: &Track) -> String {
 }
 
 fn artwork_color(seed: &str) -> Color {
-    const COLORS: [Color; 6] = [
-        Color::from_rgb8(0xd8, 0x5f, 0xb4),
-        Color::from_rgb8(0x7d, 0x74, 0xc9),
-        Color::from_rgb8(0x4c, 0x9b, 0xb8),
-        Color::from_rgb8(0xb8, 0x7a, 0x55),
-        Color::from_rgb8(0x62, 0xa8, 0x83),
-        Color::from_rgb8(0xb2, 0x6a, 0x9e),
-    ];
+    // Placeholder tiles follow the active accent rather than a fixed palette.
+    // This keeps a pink-ish tile from appearing when the user selected Amber,
+    // Teal or Blue.
     let hash = seed.bytes().fold(2_166_136_261u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
     });
-    COLORS[hash as usize % COLORS.len()]
+    let accent = accent_rgb();
+    let target = match hash % 5 {
+        0 => (0xff, 0xff, 0xff),
+        1 => (0x0c, 0x0a, 0x10),
+        2 => (0x68, 0xa8, 0xff),
+        3 => (0xf0, 0xd0, 0xa0),
+        _ => (0x9c, 0x93, 0xa8),
+    };
+    let amount = 0.10 + (hash / 5 % 4) as f32 * 0.07;
+    let (red, green, blue) = mix_rgb(accent, target, amount);
+    Color::from_rgb8(red, green, blue)
 }
 
 #[derive(Debug, Clone)]
