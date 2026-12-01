@@ -15529,7 +15529,7 @@ impl FluxReady {
                     .color(muted_color()),
                 theme_buttons,
                 text("Visualizer").size(ts(FONT_BODY)).color(text_color()),
-                text("Wave is a refined scope; Ambient orbs and Pixel wave respond to real audio energy and freeze when paused.")
+                text("Player visualizers. Wave is a refined scope; Ambient orbs and Pixel wave respond to real audio energy and freeze when paused. Home's Audio Atmosphere uses the independent Living Field environment.")
                     .size(ts(11.5))
                     .color(muted_color()),
                 {
@@ -18116,14 +18116,16 @@ impl FluxReady {
                         row![
                             fallback_artwork(32.0, Icon::Artists),
                             column![
-                                text(artist.name().to_owned())
-                                    .size(ts(14.5))
-                                    .color(text_color()),
-                                text(format!("Artist {}", artist.id()))
-                                    .size(ts(10.5))
-                                    .color(muted_color()),
+                                clipped_card_text(artist.name(), 42, ts(14.5), text_color()),
+                                clipped_card_text(
+                                    &format!("Artist {}", artist.id()),
+                                    42,
+                                    ts(10.5),
+                                    muted_color(),
+                                ),
                             ]
-                            .spacing(1),
+                            .spacing(1)
+                            .width(Length::Fill),
                         ]
                         .spacing(9)
                         .align_y(Alignment::Center),
@@ -18151,12 +18153,16 @@ impl FluxReady {
                         row![
                             self.album_artwork(Some(*album_id), 32.0, ContentFit::Cover),
                             column![
-                                text(title.clone()).size(ts(14.5)).color(text_color()),
-                                text(format!("Album {} · {owner}", album_id))
-                                    .size(ts(10.5))
-                                    .color(muted_color()),
+                                clipped_card_text(title, 42, ts(14.5), text_color()),
+                                clipped_card_text(
+                                    &format!("Album {} · {owner}", album_id),
+                                    42,
+                                    ts(10.5),
+                                    muted_color(),
+                                ),
                             ]
-                            .spacing(1),
+                            .spacing(1)
+                            .width(Length::Fill),
                         ]
                         .spacing(9)
                         .align_y(Alignment::Center),
@@ -20376,14 +20382,13 @@ impl FluxReady {
                         text("CONTINUE LISTENING")
                             .size(ts(FONT_LABEL))
                             .color(accent()),
-                        text(track.title()).size(ts(FONT_TITLE)).color(text_color()),
-                        text(format!(
-                            "{} · {}",
-                            display_artist(track),
-                            display_album(track)
-                        ))
-                        .size(ts(FONT_LABEL))
-                        .color(muted_color()),
+                        clipped_card_text(track.title(), 34, ts(FONT_TITLE), text_color()),
+                        clipped_card_text(
+                            &format!("{} · {}", display_artist(track), display_album(track)),
+                            40,
+                            ts(FONT_LABEL),
+                            muted_color(),
+                        ),
                         row![
                             button(
                                 text(match self.controller.player_state() {
@@ -20690,7 +20695,7 @@ impl FluxReady {
                             clipped_card_text(&subtitle, 56, ts(FONT_META), muted_color()),
                             iced::widget::Space::new().height(Length::Fill),
                             row![
-                                text(format!("{} tracks", ids.len()))
+                                text(pluralize(ids.len(), "track"))
                                     .size(ts(FONT_LABEL))
                                     .color(muted_color())
                                     .width(Length::Fill),
@@ -21103,7 +21108,7 @@ impl FluxReady {
             .padding(8),
         )
         .width(Length::FillPortion(1))
-        .height(Length::Fixed(ts(190.0)))
+        .height(Length::Fixed(ts(210.0)))
         .style(group_style)
         .on_press(Message::OpenAlbum(album_id))
         .into()
