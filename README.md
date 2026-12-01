@@ -110,6 +110,13 @@ dialogs, and an original Living Field Audio Atmosphere with bounded organic
 cells, idle drift and reduced-motion stillness. The audit matrix, architecture
 and validation notes are in [`docs/m33-visual-overhaul.md`](docs/m33-visual-overhaul.md).
 
+M34 establishes a shared motion language: an interruption-safe scalar
+animation primitive, page and sidebar navigation transitions, player identity
+and favourite feedback, modal/import-stage lifts, visualizer mode reveals and
+smoothed Living Field energy transitions. The 16 ms motion timer only runs while
+something is animating, and Reduce Motion resolves transitions directly. See
+[`docs/m34-motion-system.md`](docs/m34-motion-system.md).
+
 Canonical schema 2 gives every Album an explicit ordered participant set in
 addition to its physical owner. Participation is independent of Track credits;
 collaborative releases are one Album entity with one cover, order and audio set,

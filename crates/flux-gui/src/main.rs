@@ -226,6 +226,13 @@ pub fn accent_pressed() -> Color {
 pub fn on_accent() -> Color {
     bg_color()
 }
+
+fn with_alpha(color: Color, alpha: f32) -> Color {
+    Color {
+        a: color.a * alpha.clamp(0.0, 1.0),
+        ..color
+    }
+}
 static UI_TEXT_SCALE: AtomicU32 = AtomicU32::new(100);
 
 /// Applies one supported interface text-scale percentage.
@@ -267,6 +274,98 @@ const TRACK_CARD_HEIGHT: f32 = 272.0;
 const DASHBOARD_CARD_HEIGHT: f32 = 172.0;
 const DASHBOARD_SECTION_HEIGHT: f32 = 196.0;
 const COLLECTION_CARD_HEIGHT: f32 = 204.0;
+
+// Shared motion language. Durations are deliberately short: Flux should feel
+// immediate, with spatial easing reserved for context changes.
+const MOTION_FAST: Duration = Duration::from_millis(140);
+const MOTION_STANDARD: Duration = Duration::from_millis(190);
+const MOTION_EMPHASIS: Duration = Duration::from_millis(320);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MotionCurve {
+    Linear,
+    OutCubic,
+    OutQuint,
+}
+
+fn ease_motion(value: f32, curve: MotionCurve) -> f32 {
+    let t = value.clamp(0.0, 1.0);
+    match curve {
+        MotionCurve::Linear => t,
+        MotionCurve::OutCubic => 1.0 - (1.0 - t).powi(3),
+        MotionCurve::OutQuint => 1.0 - (1.0 - t).powi(5),
+    }
+}
+
+/// One interruption-safe scalar transition.
+///
+/// Starting a new target samples the current value first, so rapid navigation
+/// or playback changes cannot snap back to an old origin.
+#[derive(Debug, Clone, Copy)]
+struct MotionValue {
+    from: f32,
+    to: f32,
+    started: Instant,
+    duration: Duration,
+    curve: MotionCurve,
+}
+
+impl MotionValue {
+    fn settled(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            started: Instant::now(),
+            duration: Duration::ZERO,
+            curve: MotionCurve::Linear,
+        }
+    }
+
+    fn entrance(&mut self, now: Instant, duration: Duration, curve: MotionCurve) {
+        if self.is_animating(now) {
+            self.animate_to(1.0, now, duration, curve);
+        } else {
+            self.restart_from(0.0, 1.0, now, duration, curve);
+        }
+    }
+
+    fn animate_to(&mut self, target: f32, now: Instant, duration: Duration, curve: MotionCurve) {
+        let current = self.value(now);
+        self.from = current;
+        self.to = target;
+        self.started = now;
+        self.duration = duration;
+        self.curve = curve;
+    }
+
+    fn restart_from(
+        &mut self,
+        origin: f32,
+        target: f32,
+        now: Instant,
+        duration: Duration,
+        curve: MotionCurve,
+    ) {
+        self.from = origin;
+        self.to = target;
+        self.started = now;
+        self.duration = duration;
+        self.curve = curve;
+    }
+
+    fn value(&self, now: Instant) -> f32 {
+        if self.duration.is_zero() {
+            return self.to;
+        }
+        let elapsed = now.saturating_duration_since(self.started);
+        let progress = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * ease_motion(progress, self.curve)
+    }
+
+    fn is_animating(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) < self.duration
+    }
+}
 
 const TRACK_PAGE_SIZE: usize = 150;
 const GROUP_PAGE_SIZE: usize = 100;
@@ -502,11 +601,32 @@ fn select_style(_: &Theme, status: pick_list::Status) -> pick_list::Style {
     }
 }
 
+fn blend_color(from: Color, to: Color, amount: f32) -> Color {
+    let amount = amount.clamp(0.0, 1.0);
+    Color {
+        r: from.r + (to.r - from.r) * amount,
+        g: from.g + (to.g - from.g) * amount,
+        b: from.b + (to.b - from.b) * amount,
+        a: from.a + (to.a - from.a) * amount,
+    }
+}
+
 fn nav_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    nav_style_animated(active, 1.0)
+}
+
+fn nav_style_animated(
+    active: bool,
+    progress: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
+        let progress = progress.clamp(0.0, 1.0);
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let background = if active {
-            accent_soft()
+            Color {
+                a: 0.14 * progress,
+                ..accent()
+            }
         } else if hovered {
             surface_hi_color()
         } else {
@@ -515,7 +635,7 @@ fn nav_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
         button::Style {
             background: Some(background.into()),
             text_color: if active {
-                accent()
+                blend_color(muted_color(), accent(), progress)
             } else if hovered {
                 text_color()
             } else {
@@ -523,7 +643,10 @@ fn nav_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
             },
             border: Border {
                 color: if active {
-                    accent_border()
+                    Color {
+                        a: 0.40 * progress,
+                        ..accent()
+                    }
                 } else {
                     Color::TRANSPARENT
                 },
@@ -781,15 +904,16 @@ fn queue_gap_line<'a>(active: bool) -> Element<'a, Message> {
 
 fn group_style(_: &Theme, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let pressed = matches!(status, button::Status::Pressed);
+    let background = if pressed {
+        blend_color(surface_hi_color(), accent(), 0.08)
+    } else if hovered {
+        surface_hi_color()
+    } else {
+        surface_color()
+    };
     button::Style {
-        background: Some(
-            (if hovered {
-                surface_hi_color()
-            } else {
-                surface_color()
-            })
-            .into(),
-        ),
+        background: Some(background.into()),
         text_color: text_color(),
         border: Border {
             color: if hovered {
@@ -800,7 +924,15 @@ fn group_style(_: &Theme, status: button::Status) -> button::Style {
             width: 1.0,
             radius: CARD_RADIUS.into(),
         },
-        shadow: Shadow::default(),
+        shadow: if hovered {
+            Shadow {
+                color: Color::from_rgba8(0, 0, 0, 0.28),
+                offset: iced::Vector::new(0.0, 2.0),
+                blur_radius: 8.0,
+            }
+        } else {
+            Shadow::default()
+        },
         snap: true,
     }
 }
@@ -810,6 +942,7 @@ use flux_app::{WaveformScope as FlowScope, waveform_sample as scope_sample};
 struct FlowOscilloscope<'a> {
     samples: &'a [f32],
     height: f32,
+    reveal: f32,
 }
 
 impl<Message, Theme, R> Widget<Message, Theme, R> for FlowOscilloscope<'_>
@@ -856,6 +989,7 @@ where
             OSC_BACKGROUND,
         );
 
+        let reveal = self.reveal.clamp(0.0, 1.0);
         let columns = bounds.width.ceil().max(1.0) as usize;
         let center = bounds.y + bounds.height / 2.0;
 
@@ -884,7 +1018,7 @@ where
                     column as f32 / (columns - 1) as f32
                 };
                 let value = scope_sample(self.samples, t).clamp(-1.0, 1.0);
-                let y = center + value * (bounds.height / 2.0);
+                let y = center + value * (bounds.height / 2.0) * reveal;
                 let top = previous_y.min(y);
                 let bottom = previous_y.max(y);
                 let height = (bottom - top + width + halo * 2.0).max(width);
@@ -929,8 +1063,8 @@ where
         // Silence (idle, paused or no audio yet) keeps only the quiet guide
         // line so the transport does not look like it is playing.
         if !self.samples.iter().all(|sample| sample.abs() < 1e-5) {
-            draw_trace(osc_glow(), 3.0, 1.0);
-            draw_trace(osc_color(), OSC_LINE_WIDTH, 0.0);
+            draw_trace(with_alpha(osc_glow(), reveal), 3.0, 1.0);
+            draw_trace(with_alpha(osc_color(), reveal), OSC_LINE_WIDTH, 0.0);
         }
     }
 }
@@ -945,6 +1079,7 @@ struct AmbientOrbs {
     low: f32,
     phase: f32,
     height: f32,
+    reveal: f32,
 }
 
 impl<Message, Theme, R> Widget<Message, Theme, R> for AmbientOrbs
@@ -976,6 +1111,7 @@ where
         let (red, green, blue) = accent_rgb();
         let energy = self.energy.clamp(0.0, 1.0);
         let low = self.low.clamp(0.0, 1.0);
+        let reveal = self.reveal.clamp(0.0, 1.0);
         for orb in 0..4 {
             let phase = self.phase + orb as f32 * 1.7;
             let x =
@@ -988,7 +1124,7 @@ where
                     + 0.06 * energy);
             for ring in 0..3 {
                 let ring_radius = radius * (1.0 + ring as f32 * 0.42);
-                let alpha = (0.10 + energy * 0.18) / (ring as f32 + 1.0);
+                let alpha = (0.10 + energy * 0.18) / (ring as f32 + 1.0) * reveal;
                 renderer.fill_quad(
                     Quad {
                         bounds: Rectangle {
@@ -1240,6 +1376,7 @@ struct PixelWave<'a> {
     energy: f32,
     phase: f32,
     height: f32,
+    reveal: f32,
 }
 
 impl<Message, Theme, R> Widget<Message, Theme, R> for PixelWave<'_>
@@ -1274,6 +1411,7 @@ where
         let cell = (bounds.width / columns as f32).min(bounds.height / rows as f32);
         let gap = (cell * 0.18).max(0.8);
         let energy = self.energy.clamp(0.0, 1.0);
+        let reveal = self.reveal.clamp(0.0, 1.0);
         let center = bounds.y + bounds.height * 0.5;
         for column in 0..columns {
             let t = if columns <= 1 {
@@ -1288,7 +1426,7 @@ where
             if quantized == 0 {
                 continue;
             }
-            let alpha = 0.16 + 0.55 * amplitude.min(1.0);
+            let alpha = (0.16 + 0.55 * amplitude.min(1.0)) * reveal;
             let color = Color::from_rgba8(red, green, blue, alpha);
             let x = bounds.x + column as f32 * cell;
             for layer in 0..2 {
@@ -3240,6 +3378,20 @@ struct FluxReady {
     visual_high: f32,
     visual_phase: f32,
     atmosphere_phase: f32,
+    atmosphere_energy: f32,
+    page_motion: MotionValue,
+    nav_motion: MotionValue,
+    dialog_motion: MotionValue,
+    player_track_motion: MotionValue,
+    visualizer_motion: MotionValue,
+    import_stage_motion: MotionValue,
+    favorite_motion: Option<(TrackId, MotionValue)>,
+    last_navigation_key: u64,
+    last_motion_track: Option<TrackId>,
+    last_visualizer_mode: VisualizerMode,
+    last_import_stage: ImportUiStage,
+    last_modal_open: bool,
+    last_import_editor_open: bool,
     audio_devices: Vec<flux_app::AudioOutputDevice>,
     audio_devices_loading: bool,
     audio_devices_open: bool,
@@ -3862,10 +4014,12 @@ impl FluxReady {
         set_interface_scale(controller.text_scale());
         let show_setup = controller.legacy_index_write_protected();
         let current = controller.current_queue_entry_id();
+        let last_motion_track = controller.current_id();
+        let last_visualizer_mode = controller.visualizer();
         let queue_page = current
             .and_then(|entry| controller.queue_entry_index(entry))
             .map_or(0, |index| index / QUEUE_PAGE_SIZE);
-        Self {
+        let mut gui = Self {
             controller,
             search: String::new(),
             search_cache: RefCell::new(SearchCache::default()),
@@ -3971,6 +4125,20 @@ impl FluxReady {
             visual_high: 0.0,
             visual_phase: 0.0,
             atmosphere_phase: 0.0,
+            atmosphere_energy: 0.0,
+            page_motion: MotionValue::settled(1.0),
+            nav_motion: MotionValue::settled(1.0),
+            dialog_motion: MotionValue::settled(1.0),
+            player_track_motion: MotionValue::settled(1.0),
+            visualizer_motion: MotionValue::settled(1.0),
+            import_stage_motion: MotionValue::settled(1.0),
+            favorite_motion: None,
+            last_navigation_key: 0,
+            last_motion_track,
+            last_visualizer_mode,
+            last_import_stage: ImportUiStage::Choose,
+            last_modal_open: false,
+            last_import_editor_open: false,
             audio_devices: Vec::new(),
             audio_devices_loading: false,
             audio_devices_open: false,
@@ -3997,7 +4165,11 @@ impl FluxReady {
             library_missing: false,
             waveform_seen: false,
             closed: false,
-        }
+        };
+        gui.last_navigation_key = gui.navigation_key();
+        gui.last_modal_open = gui.modal_is_open();
+        gui.last_import_editor_open = gui.import_editor_is_open();
+        gui
     }
 
     fn subscription(&self, _main_window: window::Id) -> Subscription<Message> {
@@ -4008,13 +4180,9 @@ impl FluxReady {
                 .map(|(id, size)| Message::WindowResizedIn(id, size.width, size.height)),
             iced::event::listen_with(global_input_events),
         ];
-        if !self.controller.reduced_motion() {
-            let now = Instant::now();
-            if self.menu_motion.is_animating(now) || self.queue_motion.is_animating(now) {
-                subscriptions.push(
-                    iced::time::every(Duration::from_millis(16)).map(|_| Message::MotionTick),
-                );
-            }
+        if self.motion_is_animating() {
+            subscriptions
+                .push(iced::time::every(Duration::from_millis(16)).map(|_| Message::MotionTick));
         }
         if self.controller.player_state() == PlaybackState::Playing
             && self.controller.audio_status().is_ready()
@@ -6296,7 +6464,224 @@ impl FluxReady {
     /// Side effects that must run after every message, including early returns
     /// inside the update match. Import draft persistence is debounced here so
     /// no individual edit handler needs its own write.
+    fn navigation_key(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.view.label().hash(&mut hasher);
+        self.show_setup.hash(&mut hasher);
+        self.selected_group.hash(&mut hasher);
+        self.selected_artist_id()
+            .map(ArtistId::get)
+            .hash(&mut hasher);
+        self.selected_album_id().map(AlbumId::get).hash(&mut hasher);
+        self.selected_playlist
+            .map(PlaylistId::get)
+            .hash(&mut hasher);
+        self.collection
+            .map(|collection| collection.label())
+            .hash(&mut hasher);
+        self.selected_lyrics.map(TrackId::get).hash(&mut hasher);
+        self.track_editor.is_some().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn modal_is_open(&self) -> bool {
+        self.queue_overlay_open
+            || self.lyrics_overlay_open
+            || self.lyrics_import.is_some()
+            || self.playlist_create_open
+            || self.batch_review.is_some()
+            || self.album_transfer.is_some()
+            || self.deletion_manager.is_some()
+            || self.track_menu.is_some()
+            || (self.import_manager.is_some() && !self.import_window_active)
+            || self.external_drag_hover
+    }
+
+    fn import_editor_is_open(&self) -> bool {
+        self.import_manager.as_ref().is_some_and(|manager| {
+            manager.artist_editor.is_some() || manager.album_editor.is_some()
+        })
+    }
+
+    fn page_progress(&self) -> f32 {
+        if self.controller.reduced_motion() {
+            1.0
+        } else {
+            self.page_motion.value(Instant::now())
+        }
+    }
+
+    fn nav_progress(&self) -> f32 {
+        if self.controller.reduced_motion() {
+            1.0
+        } else {
+            self.nav_motion.value(Instant::now())
+        }
+    }
+
+    fn dialog_progress(&self) -> f32 {
+        if self.controller.reduced_motion() {
+            1.0
+        } else {
+            self.dialog_motion.value(Instant::now())
+        }
+    }
+
+    fn import_stage_progress(&self) -> f32 {
+        if self.controller.reduced_motion() {
+            1.0
+        } else {
+            self.import_stage_motion.value(Instant::now())
+        }
+    }
+
+    fn player_track_progress(&self) -> f32 {
+        if self.controller.reduced_motion() {
+            1.0
+        } else {
+            self.player_track_motion.value(Instant::now())
+        }
+    }
+
+    fn visualizer_reveal(&self) -> f32 {
+        if self.controller.reduced_motion() {
+            1.0
+        } else {
+            self.visualizer_motion.value(Instant::now())
+        }
+    }
+
+    fn start_favorite_pulse(&mut self, track: TrackId) {
+        if self.controller.reduced_motion() {
+            return;
+        }
+        let now = Instant::now();
+        let mut motion = MotionValue::settled(0.0);
+        motion.restart_from(0.0, 1.0, now, MOTION_FAST, MotionCurve::OutCubic);
+        self.favorite_motion = Some((track, motion));
+    }
+
+    fn favorite_pulse(&self, track: TrackId) -> f32 {
+        if self.controller.reduced_motion() {
+            return 0.0;
+        }
+        let Some((pulsed, motion)) = self.favorite_motion.as_ref() else {
+            return 0.0;
+        };
+        if *pulsed != track {
+            return 0.0;
+        }
+        let progress = motion.value(Instant::now()).clamp(0.0, 1.0);
+        (std::f32::consts::PI * progress).sin().max(0.0)
+    }
+
+    fn motion_is_animating(&self) -> bool {
+        if self.controller.reduced_motion() {
+            return false;
+        }
+        let now = Instant::now();
+        self.menu_motion.is_animating(now)
+            || self.queue_motion.is_animating(now)
+            || self.page_motion.is_animating(now)
+            || self.nav_motion.is_animating(now)
+            || self.dialog_motion.is_animating(now)
+            || self.player_track_motion.is_animating(now)
+            || self.visualizer_motion.is_animating(now)
+            || self.import_stage_motion.is_animating(now)
+            || self
+                .favorite_motion
+                .as_ref()
+                .is_some_and(|(_, motion)| motion.is_animating(now))
+    }
+
+    fn update_motion_state(&mut self) {
+        let now = Instant::now();
+        if self.controller.reduced_motion() {
+            if self.page_motion.value(now) < 1.0 {
+                self.page_motion = MotionValue::settled(1.0);
+            }
+            if self.nav_motion.value(now) < 1.0 {
+                self.nav_motion = MotionValue::settled(1.0);
+            }
+            if self.dialog_motion.value(now) < 1.0 {
+                self.dialog_motion = MotionValue::settled(1.0);
+            }
+            if self.player_track_motion.value(now) < 1.0 {
+                self.player_track_motion = MotionValue::settled(1.0);
+            }
+            if self.visualizer_motion.value(now) < 1.0 {
+                self.visualizer_motion = MotionValue::settled(1.0);
+            }
+            if self.import_stage_motion.value(now) < 1.0 {
+                self.import_stage_motion = MotionValue::settled(1.0);
+            }
+            self.favorite_motion = None;
+            return;
+        }
+
+        let navigation = self.navigation_key();
+        if navigation != self.last_navigation_key {
+            self.last_navigation_key = navigation;
+            self.page_motion
+                .entrance(now, MOTION_EMPHASIS, MotionCurve::OutCubic);
+            self.nav_motion
+                .entrance(now, MOTION_STANDARD, MotionCurve::OutQuint);
+        }
+
+        let current = self.controller.current_id();
+        if current != self.last_motion_track {
+            self.last_motion_track = current;
+            self.player_track_motion
+                .entrance(now, MOTION_EMPHASIS, MotionCurve::OutCubic);
+        }
+
+        let visualizer = self.controller.visualizer();
+        if visualizer != self.last_visualizer_mode {
+            self.last_visualizer_mode = visualizer;
+            self.visualizer_motion
+                .entrance(now, MOTION_STANDARD, MotionCurve::OutCubic);
+        }
+
+        let stage = self
+            .import_manager
+            .as_ref()
+            .map_or(ImportUiStage::Choose, |manager| manager.stage);
+        if stage != self.last_import_stage {
+            self.last_import_stage = stage;
+            self.import_stage_motion.restart_from(
+                0.0,
+                1.0,
+                now,
+                MOTION_STANDARD,
+                MotionCurve::OutCubic,
+            );
+        }
+
+        let modal = self.modal_is_open();
+        if modal && !self.last_modal_open {
+            self.dialog_motion
+                .entrance(now, MOTION_STANDARD, MotionCurve::OutCubic);
+        }
+        self.last_modal_open = modal;
+
+        let editor = self.import_editor_is_open();
+        if editor && !self.last_import_editor_open {
+            self.dialog_motion
+                .entrance(now, MOTION_STANDARD, MotionCurve::OutCubic);
+        }
+        self.last_import_editor_open = editor;
+
+        if self
+            .favorite_motion
+            .as_ref()
+            .is_some_and(|(_, motion)| !motion.is_animating(now))
+        {
+            self.favorite_motion = None;
+        }
+    }
+
     fn after_update(&mut self, message: &Message) {
+        self.update_motion_state();
         if !matches!(message, Message::Tick) || self.import_manager.is_none() {
             return;
         }
@@ -10123,6 +10508,7 @@ impl FluxReady {
             }
             Message::TrackFavoriteToggle(id) => match self.controller.toggle_track_favorite(id) {
                 Ok(favorite) => {
+                    self.start_favorite_pulse(id);
                     *self.dashboard_cache.borrow_mut() = None;
                     self.lifecycle_msg = Some(format!(
                         "Track {id} marked {}favorite.",
@@ -10980,6 +11366,11 @@ impl FluxReady {
                         PlaybackState::Stopped => 0.010,
                     };
                     self.atmosphere_phase = (self.atmosphere_phase + speed) % 10_000.0;
+                    let playing = self.controller.player_state() == PlaybackState::Playing
+                        && self.controller.audio_status().is_ready();
+                    let target = if playing { self.visual_energy } else { 0.0 };
+                    let blend = if playing { 0.16 } else { 0.07 };
+                    self.atmosphere_energy += (target - self.atmosphere_energy) * blend;
                 }
             }
             Message::WindowResizedIn(_, width, height) => {
@@ -11034,7 +11425,12 @@ impl FluxReady {
         let queue_placement = self.queue_placement();
         let queue_progress = self.queue_progress();
         let queue_animating = queue_progress > 0.01;
-        let mut body = row![self.sidebar(), rule(), self.central()]
+        let page_offset = (1.0 - self.page_progress()).clamp(0.0, 1.0) * 14.0;
+        let central = container(self.central())
+            .padding(iced::Padding::default().top(page_offset))
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let mut body = row![self.sidebar(), rule(), central]
             .height(Length::Fill)
             .width(Length::Fill);
         if queue_placement == QueuePlacement::Inline && queue_animating {
@@ -12262,9 +12658,15 @@ impl FluxReady {
             ]
             .spacing(8),
         );
-        let dialog = container(body.padding(24))
-            .width(Length::Fixed(560.0))
-            .style(card_style);
+        let lift = (1.0 - self.dialog_progress()).clamp(0.0, 1.0) * 10.0;
+        let dialog = container(body.padding(iced::Padding {
+            top: 24.0 + lift,
+            right: 24.0,
+            bottom: 24.0,
+            left: 24.0,
+        }))
+        .width(Length::Fixed(560.0))
+        .style(card_style);
         container(dialog)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -12411,8 +12813,14 @@ impl FluxReady {
             ]
             .spacing(8),
         );
+        let lift = (1.0 - self.dialog_progress()).clamp(0.0, 1.0) * 10.0;
         let dialog = container(body)
-            .padding(24)
+            .padding(iced::Padding {
+                top: 24.0 + lift,
+                right: 24.0,
+                bottom: 24.0,
+                left: 24.0,
+            })
             .width(Length::Fixed(680.0))
             .max_height(860.0)
             .style(card_style);
@@ -12454,8 +12862,15 @@ impl FluxReady {
                 | ImportUiStage::Cancelled
                 | ImportUiStage::Failed
         ) && manager.browser.is_none();
+        let stage_padding = if windowed { 24.0 } else { 16.0 };
+        let stage_lift = (1.0 - self.import_stage_progress()).clamp(0.0, 1.0) * 8.0;
         let panel = container(panel)
-            .padding(if windowed { 24 } else { 16 })
+            .padding(iced::Padding {
+                top: stage_padding + stage_lift,
+                right: stage_padding,
+                bottom: stage_padding,
+                left: stage_padding,
+            })
             .width(Length::Fill)
             .max_width(if windowed {
                 1_400.0
@@ -14859,6 +15274,7 @@ impl FluxReady {
             view_icon(LibraryView::Dashboard),
             LibraryView::Dashboard.label(),
             self.view == LibraryView::Dashboard && !self.show_setup,
+            self.nav_progress(),
             Message::SelectView(LibraryView::Dashboard),
         ));
         nav_items = nav_items.push(iced::widget::Space::new().height(Length::Fixed(GAP_MD)));
@@ -14876,6 +15292,7 @@ impl FluxReady {
                 view_icon(view),
                 view.label(),
                 self.view == view && !self.show_setup,
+                self.nav_progress(),
                 Message::SelectView(view),
             ));
         }
@@ -14890,6 +15307,7 @@ impl FluxReady {
                 view_icon(view),
                 view.label(),
                 self.view == view && !self.show_setup,
+                self.nav_progress(),
                 Message::SelectView(view),
             ));
         }
@@ -14939,12 +15357,14 @@ impl FluxReady {
             Icon::Folders,
             "Library setup",
             self.show_setup,
+            self.nav_progress(),
             Message::ToggleSetup,
         ));
         nav = nav.push(sidebar_destination(
             Icon::Settings,
             "Settings",
             self.view == LibraryView::Settings && !self.show_setup,
+            self.nav_progress(),
             Message::SelectView(LibraryView::Settings),
         ));
 
@@ -18216,6 +18636,7 @@ impl FluxReady {
                                     .controller
                                     .rating(*id)
                                     .is_some_and(|rating| rating.favorite),
+                                favorite_pulse: self.favorite_pulse(*id),
                             },
                             self.window_width < 1_020.0,
                         ),
@@ -18683,9 +19104,15 @@ impl FluxReady {
             ]
             .spacing(8),
         );
+        let lift = (1.0 - self.dialog_progress()).clamp(0.0, 1.0) * 10.0;
         container(
             container(content)
-                .padding(18)
+                .padding(iced::Padding {
+                    top: 18.0 + lift,
+                    right: 18.0,
+                    bottom: 18.0,
+                    left: 18.0,
+                })
                 .width(Length::Fill)
                 .max_width(520.0)
                 .style(import_panel_style),
@@ -19905,9 +20332,15 @@ impl FluxReady {
             ]
             .spacing(8),
         );
+        let lift = (1.0 - self.dialog_progress()).clamp(0.0, 1.0) * 10.0;
         container(
             container(body)
-                .padding(18)
+                .padding(iced::Padding {
+                    top: 18.0 + lift,
+                    right: 18.0,
+                    bottom: 18.0,
+                    left: 18.0,
+                })
                 .width(Length::Fill)
                 .max_width(720.0)
                 .max_height(560.0)
@@ -21054,6 +21487,7 @@ impl FluxReady {
                             .controller
                             .rating(track_id)
                             .is_some_and(|rating| rating.favorite),
+                        favorite_pulse: self.favorite_pulse(track_id),
                     },
                     self.window_width < 1_020.0,
                 ));
@@ -21595,6 +22029,7 @@ impl FluxReady {
                             .controller
                             .rating(*track_id)
                             .is_some_and(|rating| rating.favorite),
+                        favorite_pulse: self.favorite_pulse(*track_id),
                     },
                     self.window_width < 1_020.0,
                 );
@@ -21905,6 +22340,7 @@ impl FluxReady {
                         .controller
                         .rating(*id)
                         .is_some_and(|rating| rating.favorite),
+                    favorite_pulse: self.favorite_pulse(*id),
                 },
                 self.window_width < 1_020.0,
             ));
@@ -23092,12 +23528,28 @@ impl FluxReady {
             || self.album_artwork(current_album, 54.0, ContentFit::Cover),
             |entry| self.track_artwork(entry.track(), current_album, 54.0, ContentFit::Cover),
         );
+        let track_reveal = self.player_track_progress();
+        let track_flash = (1.0 - track_reveal).clamp(0.0, 1.0);
+        let player_art = container(player_art).padding(1.0).style(move |_| {
+            container::Style::default().border(Border {
+                color: Color {
+                    a: 0.65 * track_flash,
+                    ..accent()
+                },
+                width: 1.0,
+                radius: 10.0.into(),
+            })
+        });
         let left = container(
             row![player_art, info]
                 .spacing(12)
                 .align_y(Alignment::Center),
         )
-        .width(Length::Fixed(if compact { 220.0 } else { 260.0 }));
+        .width(Length::Fixed(if compact { 220.0 } else { 260.0 }))
+        .padding(iced::Padding {
+            left: track_flash * 6.0,
+            ..iced::Padding::default()
+        });
 
         let center = column![controls, progress_row]
             .spacing(4)
@@ -23160,14 +23612,14 @@ impl FluxReady {
         } else {
             match self.controller.player_state() {
                 PlaybackState::Playing => {
-                    format!("{:.0}%", (self.visual_energy * 100.0).clamp(0.0, 100.0))
+                    format!("{:.0}%", (self.atmosphere_energy * 100.0).clamp(0.0, 100.0))
                 }
                 PlaybackState::Paused => "paused".to_owned(),
                 PlaybackState::Stopped => "ambient".to_owned(),
             }
         };
         let visual: Element<'_, Message> = LivingPixelField {
-            energy: if playing { self.visual_energy } else { 0.0 },
+            energy: self.atmosphere_energy,
             peak: if playing { self.visual_peak } else { 0.0 },
             low: if playing { self.visual_low } else { 0.0 },
             high: if playing { self.visual_high } else { 0.0 },
@@ -23234,6 +23686,7 @@ impl FluxReady {
                 VisualizerMode::Wave => FlowOscilloscope {
                     samples: self.scope.samples(),
                     height: OSC_HEIGHT,
+                    reveal: self.visualizer_reveal(),
                 }
                 .into(),
                 VisualizerMode::Orbs => AmbientOrbs {
@@ -23241,6 +23694,7 @@ impl FluxReady {
                     low: self.visual_low,
                     phase: self.visual_phase,
                     height: OSC_HEIGHT,
+                    reveal: self.visualizer_reveal(),
                 }
                 .into(),
                 VisualizerMode::PixelWave => PixelWave {
@@ -23248,6 +23702,7 @@ impl FluxReady {
                     energy: self.visual_energy,
                     phase: self.visual_phase,
                     height: OSC_HEIGHT,
+                    reveal: self.visualizer_reveal(),
                 }
                 .into(),
             }
@@ -23497,6 +23952,7 @@ struct TrackRowState {
     focused: bool,
     rating: Option<u8>,
     favorite: bool,
+    favorite_pulse: f32,
 }
 
 fn filter_chip(label: impl Into<String>) -> Element<'static, Message> {
@@ -23694,16 +24150,45 @@ fn sidebar_destination<'a>(
     glyph: Icon,
     label: &'static str,
     active: bool,
+    progress: f32,
     message: Message,
 ) -> Element<'a, Message> {
-    let color = if active { accent() } else { muted_color() };
+    let color = if active {
+        blend_color(muted_color(), accent(), progress)
+    } else {
+        muted_color()
+    };
+    let indicator = container(
+        iced::widget::Space::new()
+            .width(Length::Fixed(2.0))
+            .height(Length::Fixed(14.0)),
+    )
+    .width(Length::Fixed(2.0))
+    .height(Length::Fixed(14.0))
+    .style(move |_| {
+        container::Style::default()
+            .background(Color {
+                a: if active {
+                    0.85 * progress.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+                ..accent()
+            })
+            .border(Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 1.0.into(),
+            })
+    });
     button(
         row![
+            indicator,
             container(icons::icon::<Message>(glyph, 15.0, color))
                 .width(Length::Fixed(20.0))
                 .center_x(Length::Fixed(20.0)),
             text(label).size(ts(FONT_BODY)).color(if active {
-                text_color()
+                blend_color(muted_color(), text_color(), progress)
             } else {
                 muted_color()
             }),
@@ -23713,7 +24198,7 @@ fn sidebar_destination<'a>(
     )
     .width(Length::Fill)
     .padding([7, 8])
-    .style(nav_style(active))
+    .style(nav_style_animated(active, progress))
     .on_press(message)
     .into()
 }
@@ -23952,7 +24437,7 @@ fn track_row<'a>(
         } else {
             Icon::Favorite
         },
-        13.0,
+        13.0 * (1.0 + 0.28 * state.favorite_pulse.clamp(0.0, 1.0)),
         if state.favorite {
             accent()
         } else {
@@ -24643,6 +25128,8 @@ mod tests {
             Controller::new(engine, audio, Some(dir.path().join("library-index.json")))
                 .expect("controller opens the test library");
         let last_queue_current = controller.current_queue_entry_id();
+        let last_motion_track = controller.current_id();
+        let last_visualizer_mode = controller.visualizer();
         FluxReady {
             controller,
             search: String::new(),
@@ -24749,6 +25236,20 @@ mod tests {
             visual_high: 0.0,
             visual_phase: 0.0,
             atmosphere_phase: 0.0,
+            atmosphere_energy: 0.0,
+            page_motion: MotionValue::settled(1.0),
+            nav_motion: MotionValue::settled(1.0),
+            dialog_motion: MotionValue::settled(1.0),
+            player_track_motion: MotionValue::settled(1.0),
+            visualizer_motion: MotionValue::settled(1.0),
+            import_stage_motion: MotionValue::settled(1.0),
+            favorite_motion: None,
+            last_navigation_key: 0,
+            last_motion_track,
+            last_visualizer_mode,
+            last_import_stage: ImportUiStage::Choose,
+            last_modal_open: false,
+            last_import_editor_open: false,
             audio_devices: Vec::new(),
             audio_devices_loading: false,
             audio_devices_open: false,
@@ -30118,6 +30619,74 @@ mod tests {
             .expect("append byte");
         let after = embedded_artwork_key(ArtworkOwner::Album(AlbumId::new(1)), copy);
         assert_ne!(before, after, "audio file changes invalidate the cache key");
+    }
+
+    #[test]
+    fn motion_values_are_bounded_interruptible_and_eased() {
+        let now = Instant::now();
+        assert_eq!(ease_motion(0.0, MotionCurve::OutCubic), 0.0);
+        assert_eq!(ease_motion(1.0, MotionCurve::OutQuint), 1.0);
+        assert!(ease_motion(0.5, MotionCurve::OutCubic) > 0.5);
+        assert!(ease_motion(0.25, MotionCurve::OutCubic) > 0.25);
+        let mut motion = MotionValue::settled(0.0);
+        motion.restart_from(
+            0.0,
+            1.0,
+            now,
+            Duration::from_millis(100),
+            MotionCurve::OutCubic,
+        );
+        assert_eq!(motion.value(now), 0.0);
+        assert_eq!(
+            motion.value(now + Duration::from_millis(200)),
+            1.0,
+            "a completed transition never overshoots for OutCubic"
+        );
+        assert!(motion.is_animating(now));
+        assert!(!motion.is_animating(now + Duration::from_millis(150)));
+        motion.animate_to(
+            0.0,
+            now + Duration::from_millis(50),
+            Duration::from_millis(100),
+            MotionCurve::Linear,
+        );
+        let interrupted = motion.value(now + Duration::from_millis(50));
+        assert!(interrupted > 0.0 && interrupted < 1.0);
+        assert_eq!(motion.value(now + Duration::from_millis(200)), 0.0);
+    }
+
+    #[test]
+    fn navigation_and_visualizer_changes_start_short_transitions() {
+        let dir = TempDir::new("gui-motion-navigation");
+        let mut gui = gui(&dir);
+        gui.view = LibraryView::Dashboard;
+        send(&mut gui, Message::SelectView(LibraryView::Tracks));
+        let started = Instant::now();
+        assert!(
+            gui.page_motion.value(started) < 1.0,
+            "navigation enters through the shared page transition"
+        );
+        assert!(
+            gui.nav_motion.value(started) < 1.0,
+            "the active destination indicator enters with it"
+        );
+        send(
+            &mut gui,
+            Message::VisualizerChanged(VisualizerMode::PixelWave),
+        );
+        assert!(
+            gui.visualizer_motion.value(Instant::now()) < 1.0,
+            "a visualizer mode change reveals rather than hard-cutting"
+        );
+
+        gui.controller
+            .set_reduced_motion(true)
+            .expect("reduced motion setting");
+        send(&mut gui, Message::SelectView(LibraryView::Albums));
+        assert_eq!(gui.page_progress(), 1.0);
+        assert_eq!(gui.nav_progress(), 1.0);
+        assert_eq!(gui.visualizer_reveal(), 1.0);
+        gui.controller.shutdown();
     }
 
     #[test]

@@ -4,6 +4,46 @@ All notable changes to Flux are documented here. Flux uses semantic versioning
 for release artifacts while the workspace remains at `0.1.0` until the first
 authorized release.
 
+## Unreleased — M34 motion design and animation
+
+### Motion system
+
+- Added a shared, interruption-safe `MotionValue` scalar transition with
+  fast/standard/emphasis durations and OutCubic/OutQuint easing.
+- Navigation changes now use one central signature: the page rises 10 px and
+  settles over 320 ms while the active sidebar destination fades its tint,
+  border, text and 2 px indicator over 190 ms.
+- The 16 ms motion timer exists only while an animation is active. Reduced
+  Motion resolves spatial transitions immediately and disables favourite
+  pulses and ambient drift.
+
+### Player and visualizers
+
+- Track changes pulse the player artwork border and settle its identity block
+  by 6 px without changing the transport layout.
+- Favourite toggles run a bounded 140 ms pulse on the matching Track.
+- Wave, Ambient Orbs and Pixel Wave reveal over 190 ms rather than hard-cutting
+  when the mode changes.
+
+### Dialogs and import
+
+- Playlist, lyrics-import and Import entity dialogs lift into place over
+  190 ms.
+- Import stage changes lift the workspace by 8 px while preserving every
+  existing source, review and validation behavior.
+
+### Living Field and cards
+
+- Idle/playing energy now blends through a separate atmosphere energy value so
+  pause/stop no longer collapse the field abruptly.
+- Shared cards gain a subtle hover shadow and accent-tinted pressed state while
+  keeping instant hover/press colour feedback.
+
+### Documentation
+
+- Added `docs/m34-motion-system.md` with references, timing/easing categories,
+  architecture, reduced-motion behavior and limitations.
+
 ## Unreleased — M33 visual identity and interaction overhaul
 
 ### Colour and theme
