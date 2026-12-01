@@ -145,3 +145,33 @@ The label reports the player mode separately from “LIVING FIELD”.
 - More atmosphere tuning after physical playback/listening review.
 - Playlist and Smart Collection hover/selection visual review at narrow widths.
 - Native Windows/macOS visual runtime validation.
+
+## Additional review iterations
+
+After the first pass, the following issues were found and corrected:
+
+- Dashboard ranked labels and smart-collection previews could paint past their
+  column; both now use clipped one-line containers.
+- Home's continue-listening title/metadata could change the hero height; both
+  are now one clipped line.
+- Artist discography cards clipped their metadata line; their fixed height now
+  reserves both text lines.
+- Smart Collection footers used “1 tracks”; counts are now plural-aware.
+- Search result artist/album rows were unconstrained at narrow widths; both
+  title and metadata are clipped.
+- The Album creation dialog reserved a fixed 760 px height and left a large
+  empty panel below the form; it now shrinks to content with an 860 px ceiling.
+- The settings Visualizer copy still implied that Home reused the player
+  visualizer; it now explains that Home uses the independent Living Field.
+
+Narrow validation at 920×650 covered Home, Tracks, Artists, Albums, Album
+detail, Playlists, the player bar and the playlist creation dialog. Cards
+reflowed to two columns, the right rail folded away, the compact Track table
+kept title/artwork/time/menu usable, and no title bled into adjacent metadata.
+Wide validation at 1908×1028 covered Home, Artists, Albums, Album detail,
+Artist detail, Smart Collections, Playlists, Settings, Import Source, Organize,
+Review and both entity dialogs.
+
+Runtime screenshots are kept in [`docs/evidence/m33/`](evidence/m33/README.md):
+Home with Wine/Pink, the idle Living Field, full-card Album hover, Artist
+detail, compact 920×650 Track/Album layouts and the Artist creation modal.

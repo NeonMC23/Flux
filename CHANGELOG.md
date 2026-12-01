@@ -21,9 +21,12 @@ authorized release.
   full-surface hover, clipped one-line text and reserved footer alignment.
 - Artist and Album cards are now fully clickable; Play moved to detail pages.
 - Dashboard media cards and sections have consistent dimensions and no text
-  bleed into adjacent cards.
+  bleed into adjacent cards; ranked rows and smart-collection previews are
+  clipped, and the continue card no longer changes the hero height.
 - Track list selection is a tinted surface instead of a harsh full outline.
 - Added a solid filled favourite heart tinted by the active accent.
+- Search result text, Smart Collection previews/counts and Artist discography
+  metadata are clipped/pluralized for narrow layouts.
 
 ### Import
 
