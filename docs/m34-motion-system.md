@@ -81,6 +81,8 @@ There are no per-screen animation durations. The shared constants are
   artwork and a 6 px horizontal settle.
 - The favourite toggle runs a 140 ms sine pulse on the affected heart, bounded
   to the matching stable TrackId.
+- Play/pause/stop state changes draw a 190 ms accent halo around the transport
+  cluster, then settle without moving the controls.
 - Existing queue and context-menu motion uses the same shared animation
   primitives; the queue informs width/layout from its progress.
 
@@ -144,6 +146,23 @@ When Reduce Motion is enabled:
   fixed grid caps.
 - Animation never enters the real-time audio callback and never mutates the
   Controller’s playback/library state.
+
+## Performance findings
+
+On the Intel UHD / Mesa environment, CPU was sampled from `/proc/<pid>/stat`
+over five-second windows:
+
+- release GUI idle on the Home/Tracks surface: ~3.2%;
+- release GUI during active playback with the player visualizer: ~11.4%;
+- debug GUI idle: ~8.8%;
+- debug GUI during active playback: ~39%.
+
+The debug figures are dominated by unoptimized rendering and are not a
+production benchmark. Release playback remained responsive in the inspected
+session. The 16 ms motion timer is not present at rest; it is added only while
+a motion value is animating. The Living Field’s 80 ms timer is limited to Home
+when motion is allowed. These are single-machine observations, not a formal
+GPU/CPU benchmark.
 
 ## Validation
 

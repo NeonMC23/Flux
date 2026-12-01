@@ -3383,11 +3383,13 @@ struct FluxReady {
     nav_motion: MotionValue,
     dialog_motion: MotionValue,
     player_track_motion: MotionValue,
+    transport_motion: MotionValue,
     visualizer_motion: MotionValue,
     import_stage_motion: MotionValue,
     favorite_motion: Option<(TrackId, MotionValue)>,
     last_navigation_key: u64,
     last_motion_track: Option<TrackId>,
+    last_playback_state: PlaybackState,
     last_visualizer_mode: VisualizerMode,
     last_import_stage: ImportUiStage,
     last_modal_open: bool,
@@ -4015,6 +4017,7 @@ impl FluxReady {
         let show_setup = controller.legacy_index_write_protected();
         let current = controller.current_queue_entry_id();
         let last_motion_track = controller.current_id();
+        let last_playback_state = controller.player_state();
         let last_visualizer_mode = controller.visualizer();
         let queue_page = current
             .and_then(|entry| controller.queue_entry_index(entry))
@@ -4130,11 +4133,13 @@ impl FluxReady {
             nav_motion: MotionValue::settled(1.0),
             dialog_motion: MotionValue::settled(1.0),
             player_track_motion: MotionValue::settled(1.0),
+            transport_motion: MotionValue::settled(1.0),
             visualizer_motion: MotionValue::settled(1.0),
             import_stage_motion: MotionValue::settled(1.0),
             favorite_motion: None,
             last_navigation_key: 0,
             last_motion_track,
+            last_playback_state,
             last_visualizer_mode,
             last_import_stage: ImportUiStage::Choose,
             last_modal_open: false,
@@ -6535,6 +6540,14 @@ impl FluxReady {
         }
     }
 
+    fn transport_progress(&self) -> f32 {
+        if self.controller.reduced_motion() {
+            1.0
+        } else {
+            self.transport_motion.value(Instant::now())
+        }
+    }
+
     fn player_track_progress(&self) -> f32 {
         if self.controller.reduced_motion() {
             1.0
@@ -6586,6 +6599,7 @@ impl FluxReady {
             || self.nav_motion.is_animating(now)
             || self.dialog_motion.is_animating(now)
             || self.player_track_motion.is_animating(now)
+            || self.transport_motion.is_animating(now)
             || self.visualizer_motion.is_animating(now)
             || self.import_stage_motion.is_animating(now)
             || self
@@ -6608,6 +6622,9 @@ impl FluxReady {
             }
             if self.player_track_motion.value(now) < 1.0 {
                 self.player_track_motion = MotionValue::settled(1.0);
+            }
+            if self.transport_motion.value(now) < 1.0 {
+                self.transport_motion = MotionValue::settled(1.0);
             }
             if self.visualizer_motion.value(now) < 1.0 {
                 self.visualizer_motion = MotionValue::settled(1.0);
@@ -6633,6 +6650,13 @@ impl FluxReady {
             self.last_motion_track = current;
             self.player_track_motion
                 .entrance(now, MOTION_EMPHASIS, MotionCurve::OutCubic);
+        }
+
+        let playback_state = self.controller.player_state();
+        if playback_state != self.last_playback_state {
+            self.last_playback_state = playback_state;
+            self.transport_motion
+                .entrance(now, MOTION_STANDARD, MotionCurve::OutCubic);
         }
 
         let visualizer = self.controller.visualizer();
@@ -11425,7 +11449,7 @@ impl FluxReady {
         let queue_placement = self.queue_placement();
         let queue_progress = self.queue_progress();
         let queue_animating = queue_progress > 0.01;
-        let page_offset = (1.0 - self.page_progress()).clamp(0.0, 1.0) * 14.0;
+        let page_offset = (1.0 - self.page_progress()).clamp(0.0, 1.0) * 10.0;
         let central = container(self.central())
             .padding(iced::Padding::default().top(page_offset))
             .width(Length::Fill)
@@ -23428,6 +23452,17 @@ impl FluxReady {
         ]
         .spacing(6)
         .align_y(Alignment::Center);
+        let transport_flash = (1.0 - self.transport_progress()).clamp(0.0, 1.0);
+        let transport = container(transport).padding(2.0).style(move |_| {
+            container::Style::default().border(Border {
+                color: Color {
+                    a: 0.40 * transport_flash,
+                    ..accent()
+                },
+                width: 1.0,
+                radius: 12.0.into(),
+            })
+        });
         let controls = container(transport)
             .width(Length::Fill)
             .center_x(Length::Fill);
@@ -25129,6 +25164,7 @@ mod tests {
                 .expect("controller opens the test library");
         let last_queue_current = controller.current_queue_entry_id();
         let last_motion_track = controller.current_id();
+        let last_playback_state = controller.player_state();
         let last_visualizer_mode = controller.visualizer();
         FluxReady {
             controller,
@@ -25241,11 +25277,13 @@ mod tests {
             nav_motion: MotionValue::settled(1.0),
             dialog_motion: MotionValue::settled(1.0),
             player_track_motion: MotionValue::settled(1.0),
+            transport_motion: MotionValue::settled(1.0),
             visualizer_motion: MotionValue::settled(1.0),
             import_stage_motion: MotionValue::settled(1.0),
             favorite_motion: None,
             last_navigation_key: 0,
             last_motion_track,
+            last_playback_state,
             last_visualizer_mode,
             last_import_stage: ImportUiStage::Choose,
             last_modal_open: false,

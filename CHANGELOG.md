@@ -21,6 +21,8 @@ authorized release.
 
 - Track changes pulse the player artwork border and settle its identity block
   by 6 px without changing the transport layout.
+- Play/pause/stop state changes draw a short accent halo around the transport
+  controls.
 - Favourite toggles run a bounded 140 ms pulse on the matching Track.
 - Wave, Ambient Orbs and Pixel Wave reveal over 190 ms rather than hard-cutting
   when the mode changes.
