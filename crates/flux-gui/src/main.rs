@@ -190,6 +190,42 @@ pub fn accent_border() -> Color {
     let (red, green, blue) = accent_rgb();
     Color::from_rgba8(red, green, blue, 0.40)
 }
+
+/// Mixes two RGB values in sRGB space. `amount` is clamped to `0..=1`.
+fn mix_rgb(from: (u8, u8, u8), to: (u8, u8, u8), amount: f32) -> (u8, u8, u8) {
+    let amount = amount.clamp(0.0, 1.0);
+    let channel = |from: u8, to: u8| {
+        (f32::from(from) + (f32::from(to) - f32::from(from)) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (
+        channel(from.0, to.0),
+        channel(from.1, to.1),
+        channel(from.2, to.2),
+    )
+}
+
+/// Hover state derived from the active accent, never a fixed product pink.
+pub fn accent_hover() -> Color {
+    let (red, green, blue) = mix_rgb(accent_rgb(), (0xff, 0xff, 0xff), 0.16);
+    Color::from_rgb8(red, green, blue)
+}
+
+/// Pressed state derived from the active accent.
+pub fn accent_pressed() -> Color {
+    let (red, green, blue) = mix_rgb(accent_rgb(), (0x00, 0x00, 0x00), 0.18);
+    Color::from_rgb8(red, green, blue)
+}
+
+/// Text/icon colour placed on a solid accent fill.
+///
+/// Curated and accepted custom accents are bright enough for the dark shell
+/// colour; this helper makes that relationship explicit and prevents a widget
+/// from silently reusing the wrong text token.
+pub fn on_accent() -> Color {
+    bg_color()
+}
 static UI_TEXT_SCALE: AtomicU32 = AtomicU32::new(100);
 
 /// Applies one supported interface text-scale percentage.
@@ -512,8 +548,8 @@ fn ghost_style(_: &Theme, status: button::Status) -> button::Style {
 
 fn accent_button_style(_: &Theme, status: button::Status) -> button::Style {
     let background = match status {
-        button::Status::Hovered => Color::from_rgb8(0xff, 0x86, 0xd8),
-        button::Status::Pressed => Color::from_rgb8(0xe6, 0x55, 0xb6),
+        button::Status::Hovered => accent_hover(),
+        button::Status::Pressed => accent_pressed(),
         button::Status::Disabled => surface_hi_color(),
         button::Status::Active => accent(),
     };
@@ -522,7 +558,7 @@ fn accent_button_style(_: &Theme, status: button::Status) -> button::Style {
         text_color: if matches!(status, button::Status::Disabled) {
             muted_color()
         } else {
-            bg_color()
+            on_accent()
         },
         border: Border {
             color: Color::TRANSPARENT,
@@ -580,11 +616,7 @@ fn tooltip_style(_: &Theme) -> container::Style {
 
 fn seek_style(_: &Theme, status: slider::Status) -> slider::Style {
     let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
-    let played = if active {
-        Color::from_rgb8(0xff, 0x86, 0xd8)
-    } else {
-        accent()
-    };
+    let played = if active { accent_hover() } else { accent() };
     let remaining = if active {
         border_color()
     } else {
@@ -612,11 +644,7 @@ fn seek_style(_: &Theme, status: slider::Status) -> slider::Style {
 
 fn volume_style(_: &Theme, status: slider::Status) -> slider::Style {
     let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
-    let played = if active {
-        Color::from_rgb8(0xff, 0x86, 0xd8)
-    } else {
-        accent()
-    };
+    let played = if active { accent_hover() } else { accent() };
     slider::Style {
         rail: slider::Rail {
             backgrounds: (played.into(), surface_hi_color().into()),
@@ -29571,6 +29599,21 @@ mod tests {
             .expect("append byte");
         let after = embedded_artwork_key(ArtworkOwner::Album(AlbumId::new(1)), copy);
         assert_ne!(before, after, "audio file changes invalidate the cache key");
+    }
+
+    #[test]
+    fn accent_state_derivations_are_relative_to_the_active_accent() {
+        assert_eq!(mix_rgb((10, 20, 30), (250, 250, 250), 0.0), (10, 20, 30));
+        assert_eq!(mix_rgb((10, 20, 30), (250, 250, 250), 1.0), (250, 250, 250));
+        let mid = mix_rgb((0, 100, 200), (255, 255, 255), 0.5);
+        assert_eq!(mid, (128, 178, 228));
+        // The derived states stay ordered and are never a fixed pink when the
+        // active accent is amber-like.
+        let amber = (0xf6, 0xc1, 0x5f);
+        let hover = mix_rgb(amber, (0xff, 0xff, 0xff), 0.16);
+        let pressed = mix_rgb(amber, (0x00, 0x00, 0x00), 0.18);
+        assert!(hover.0 >= amber.0 && hover.1 >= amber.1 && hover.2 >= amber.2);
+        assert!(pressed.0 < amber.0 && pressed.1 < amber.1 && pressed.2 < amber.2);
     }
 
     #[test]
