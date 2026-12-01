@@ -24007,7 +24007,7 @@ fn filter_chip(label: impl Into<String>) -> Element<'static, Message> {
 
 fn motion_animation(state: bool) -> iced::Animation<bool> {
     iced::Animation::new(state)
-        .duration(Duration::from_millis(120))
+        .duration(MOTION_FAST)
         .easing(iced::animation::Easing::EaseOutCubic)
 }
 
