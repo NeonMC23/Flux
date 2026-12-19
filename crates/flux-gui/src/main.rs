@@ -391,6 +391,26 @@ fn osc_guide() -> Color {
     let (red, green, blue) = accent_rgb();
     Color::from_rgba8(red, green, blue, 0.12)
 }
+
+/// Shared visualizer panel surface. Each renderer draws only foreground
+/// primitives, so Wave/Orb/Pixel layers can be stacked during a crossfade.
+fn osc_panel_style(_: &Theme) -> container::Style {
+    container::Style::default()
+        .background(OSC_BACKGROUND)
+        .border(Border {
+            color: Color {
+                a: 0.22,
+                ..accent()
+            },
+            width: 1.0,
+            radius: OSC_RADIUS.into(),
+        })
+        .shadow(Shadow {
+            color: osc_glow(),
+            offset: iced::Vector::ZERO,
+            blur_radius: 18.0,
+        })
+}
 const ARTWORK_CACHE_LIMIT: usize = 128;
 
 /// Inserts into a preview cache and applies the same global bound to every
@@ -542,6 +562,16 @@ fn scrollable<'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> iced::widget::Scrollable<'a, Message> {
     iced::widget::scrollable(content).style(scrollable_style)
+}
+
+/// Shared id for the central page scroll viewport so navigation can return to
+/// the top without disturbing the motion transform around the page.
+const PAGE_SCROLL_ID: &str = "flux-page-scroll";
+
+fn page_scrollable<'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> iced::widget::Scrollable<'a, Message> {
+    scrollable(content).id(PAGE_SCROLL_ID)
 }
 
 fn artwork_style(color: Color) -> impl Fn(&Theme) -> container::Style {
@@ -971,24 +1001,6 @@ where
         if bounds.width <= 0.0 || bounds.height <= 0.0 || self.samples.is_empty() {
             return;
         }
-        renderer.fill_quad(
-            Quad {
-                bounds,
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.0,
-                    radius: OSC_RADIUS.into(),
-                },
-                shadow: Shadow {
-                    color: osc_glow(),
-                    offset: iced::Vector::ZERO,
-                    blur_radius: 18.0,
-                },
-                snap: false,
-            },
-            OSC_BACKGROUND,
-        );
-
         let reveal = self.reveal.clamp(0.0, 1.0);
         let columns = bounds.width.ceil().max(1.0) as usize;
         let center = bounds.y + bounds.height / 2.0;
@@ -1006,7 +1018,7 @@ where
                 snap: false,
                 ..Quad::default()
             },
-            osc_guide(),
+            with_alpha(osc_guide(), reveal),
         );
 
         let mut draw_trace = |color: Color, width: f32, halo: f32| {
@@ -1180,6 +1192,217 @@ fn atmosphere_grid(width: f32, height: f32) -> (usize, usize) {
     )
 }
 
+/// Builds a transform that scales around `bounds`' centre, then translates.
+fn motion_transformation(
+    bounds: Rectangle,
+    translation: iced::Vector,
+    scale: f32,
+) -> iced::Transformation {
+    let scale = scale.max(0.01);
+    let center = bounds.center();
+    iced::Transformation::translate(center.x + translation.x, center.y + translation.y)
+        * iced::Transformation::scale(scale)
+        * iced::Transformation::translate(-center.x, -center.y)
+}
+
+/// Wraps arbitrary Iced content in a reusable transform animation.
+///
+/// Iced 0.14's renderer exposes `with_transformation`; this wrapper keeps the
+/// layout stable and maps pointer coordinates through the inverse transform so
+/// controls remain correct while an entrance or scale is in flight. Opacity is
+/// not a generic renderer primitive, so alpha is carried by the visualizers
+/// and theme tokens rather than this wrapper.
+fn motion_transform<'a>(
+    content: impl Into<Element<'a, Message>>,
+    translation: iced::Vector,
+    scale: f32,
+) -> Element<'a, Message> {
+    use iced::advanced::widget::Operation;
+    use iced::advanced::widget::tree::{self, Tree};
+    use iced::advanced::{Clipboard, Shell};
+
+    struct MotionTransform<'a> {
+        content: Element<'a, Message>,
+        translation: iced::Vector,
+        scale: f32,
+    }
+
+    impl Widget<Message, Theme, iced::Renderer> for MotionTransform<'_> {
+        fn tag(&self) -> tree::Tag {
+            self.content.as_widget().tag()
+        }
+
+        fn state(&self) -> tree::State {
+            self.content.as_widget().state()
+        }
+
+        fn children(&self) -> Vec<Tree> {
+            self.content.as_widget().children()
+        }
+
+        fn diff(&self, tree: &mut Tree) {
+            self.content.as_widget().diff(tree);
+        }
+
+        fn size(&self) -> iced::Size<Length> {
+            self.content.as_widget().size()
+        }
+
+        fn size_hint(&self) -> iced::Size<Length> {
+            self.content.as_widget().size_hint()
+        }
+
+        fn layout(
+            &mut self,
+            tree: &mut Tree,
+            renderer: &iced::Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            self.content.as_widget_mut().layout(tree, renderer, limits)
+        }
+
+        fn draw(
+            &self,
+            tree: &Tree,
+            renderer: &mut iced::Renderer,
+            theme: &Theme,
+            style: &renderer::Style,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+        ) {
+            let identity =
+                self.translation == iced::Vector::ZERO && (self.scale - 1.0).abs() < f32::EPSILON;
+            if identity {
+                self.content
+                    .as_widget()
+                    .draw(tree, renderer, theme, style, layout, cursor, viewport);
+                return;
+            }
+            let transformation =
+                motion_transformation(layout.bounds(), self.translation, self.scale);
+            renderer.with_transformation(transformation, |renderer| {
+                self.content
+                    .as_widget()
+                    .draw(tree, renderer, theme, style, layout, cursor, viewport);
+            });
+        }
+
+        fn operate(
+            &mut self,
+            tree: &mut Tree,
+            layout: Layout<'_>,
+            renderer: &iced::Renderer,
+            operation: &mut dyn Operation,
+        ) {
+            self.content
+                .as_widget_mut()
+                .operate(tree, layout, renderer, operation);
+        }
+
+        fn update(
+            &mut self,
+            tree: &mut Tree,
+            event: &iced::Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            renderer: &iced::Renderer,
+            clipboard: &mut dyn Clipboard,
+            shell: &mut Shell<'_, Message>,
+            viewport: &Rectangle,
+        ) {
+            let transformation =
+                motion_transformation(layout.bounds(), self.translation, self.scale);
+            let inverse = transformation.inverse();
+            let cursor = cursor * inverse;
+            self.content.as_widget_mut().update(
+                tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
+        }
+
+        fn mouse_interaction(
+            &self,
+            tree: &Tree,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            viewport: &Rectangle,
+            renderer: &iced::Renderer,
+        ) -> mouse::Interaction {
+            let inverse =
+                motion_transformation(layout.bounds(), self.translation, self.scale).inverse();
+            self.content.as_widget().mouse_interaction(
+                tree,
+                layout,
+                cursor * inverse,
+                viewport,
+                renderer,
+            )
+        }
+
+        fn overlay<'a>(
+            &'a mut self,
+            tree: &'a mut Tree,
+            layout: Layout<'a>,
+            renderer: &iced::Renderer,
+            viewport: &Rectangle,
+            translation: iced::Vector,
+        ) -> Option<iced::overlay::Element<'a, Message, Theme, iced::Renderer>> {
+            self.content
+                .as_widget_mut()
+                .overlay(tree, layout, renderer, viewport, translation)
+        }
+    }
+
+    Element::new(MotionTransform {
+        content: content.into(),
+        translation,
+        scale,
+    })
+}
+
+/// Local progress for an item in a bounded stagger. Every item starts early
+/// enough that it settles before `page_progress` reaches 1, so no extra timer
+/// schedule is needed. Indices beyond 8 reuse the last stagger slot instead
+/// of lengthening the choreography for long libraries.
+fn stagger_local(page_progress: f32, index: usize, step: f32) -> f32 {
+    let delay = (index.min(8) as f32) * step;
+    ((page_progress.clamp(0.0, 1.0) - delay) / (1.0 - delay).max(0.001)).clamp(0.0, 1.0)
+}
+
+/// Staggered card entrance within the active page transition.
+///
+/// Every card reaches its settled state by the time `page` reaches 1, so the
+/// bounded motion timer never needs a second schedule. Layout dimensions are
+/// untouched; only the rendered card is scaled/translated.
+fn card_entrance(page_progress: f32, index: usize) -> (f32, f32) {
+    let local = stagger_local(page_progress, index, 0.06);
+    let eased = ease_motion(local, MotionCurve::OutCubic);
+    let lift = (1.0 - eased) * 8.0;
+    let scale = 0.985 + 0.015 * eased;
+    (lift, scale)
+}
+
+/// Staggered list-row entrance. Rows are wide, so they only lift a few pixels
+/// rather than scaling their text; the layout bounds stay stable.
+fn list_row_entrance(page_progress: f32, index: usize) -> f32 {
+    let local = stagger_local(page_progress, index, 0.04);
+    let eased = ease_motion(local, MotionCurve::OutCubic);
+    (1.0 - eased) * 6.0
+}
+
+/// Travelling elliptical energy front for the Living Field. Returns `0..=1`.
+fn atmosphere_ripple(center_x: f32, nx: f32, ny: f32, radius: f32, aspect: f32) -> f32 {
+    let dx = (nx - center_x) * aspect * 0.42;
+    let dy = ny - 0.5 - 0.10 * (nx * 5.0 + center_x * 3.0).sin();
+    let distance = (dx * dx + dy * dy).sqrt();
+    (1.0 - (distance - radius).abs() * 4.2).clamp(0.0, 1.0)
+}
+
+fn visualizer_crossfade_opacities(progress: f32) -> (f32, f32) {
+    let progress = progress.clamp(0.0, 1.0);
+    (1.0 - progress, progress)
+}
+
 fn living_cell_hash(mut value: u32) -> u32 {
     value ^= value >> 16;
     value = value.wrapping_mul(0x7feb_352d);
@@ -1290,7 +1513,16 @@ where
                     (nx * 4.6 + ny * 2.2 + self.phase * 0.18 + depth * 1.4).sin() * 0.5 + 0.5;
                 let ribbon_b = (nx * 8.2 - ny * 3.6 - self.phase * 0.11 + 1.7).sin() * 0.5 + 0.5;
                 let current = ribbon_a.powf(2.2) * 0.70 + ribbon_b.powf(4.0) * 0.30;
-                let visibility = 0.10 + current * 0.72 + energy * 0.14;
+                // A slow expanding front lets peaks propagate through the
+                // field as a wave instead of flashing every cell at once.
+                let ripple = atmosphere_ripple(
+                    0.24 + 0.52 * ((self.phase * 0.045).sin() * 0.5 + 0.5),
+                    nx,
+                    ny,
+                    (self.phase * 0.075) % 1.45,
+                    bounds.width / bounds.height.max(1.0),
+                ) * (peak * 0.85 + energy * 0.35);
+                let visibility = 0.12 + current * 0.74 + energy * 0.16 + ripple * 0.30;
                 if noise > visibility {
                     continue;
                 }
@@ -1309,19 +1541,26 @@ where
                     .max((ny - 0.5).abs() * 1.5)
                     .min(1.0);
                 let edge_fade = (1.0 - edge * edge * 0.85).clamp(0.15, 1.0);
-                let constellation = if depth > 0.90 { 3.2 } else { 0.0 };
-                let size = 2.0 + depth * 3.2 + constellation + energy * 1.2 + peak * depth * 1.6;
-                let sparkle = (peak * depth * 0.5 + high * noise * 0.22).clamp(0.0, 0.75);
-                let alpha =
-                    (0.10 + depth * 0.24 + energy * 0.34 + sparkle * 0.25) * edge_fade * intensity;
-                let color = if depth < 0.38 {
-                    cool
-                } else if sparkle > 0.32 {
+                let constellation = if depth > 0.90 { 4.2 } else { 0.0 };
+                let size = 2.0
+                    + depth * 3.2
+                    + constellation
+                    + energy * 1.4
+                    + peak * depth * 1.8
+                    + ripple * 2.4;
+                let sparkle =
+                    (peak * depth * 0.5 + high * noise * 0.22 + ripple * 0.35).clamp(0.0, 0.85);
+                let alpha = (0.20 + depth * 0.32 + energy * 0.34 + sparkle * 0.28 + ripple * 0.30)
+                    * edge_fade
+                    * intensity;
+                let color = if ripple > 0.45 || sparkle > 0.55 {
                     warm
+                } else if depth < 0.38 {
+                    cool
                 } else {
                     (red, green, blue)
                 };
-                if depth > 0.55 && (energy + peak > 0.08 || depth > 0.90) {
+                if ripple > 0.32 || (depth > 0.55 && (energy + peak > 0.08 || depth > 0.90)) {
                     let glow = size * 3.4;
                     renderer.fill_quad(
                         Quad {
@@ -3385,6 +3624,11 @@ struct FluxReady {
     player_track_motion: MotionValue,
     transport_motion: MotionValue,
     visualizer_motion: MotionValue,
+    lyrics_motion: MotionValue,
+    settings_motion: MotionValue,
+    last_settings_key: u64,
+    last_lyrics_overlay_open: bool,
+    previous_visualizer_mode: Option<VisualizerMode>,
     import_stage_motion: MotionValue,
     favorite_motion: Option<(TrackId, MotionValue)>,
     last_navigation_key: u64,
@@ -4135,6 +4379,11 @@ impl FluxReady {
             player_track_motion: MotionValue::settled(1.0),
             transport_motion: MotionValue::settled(1.0),
             visualizer_motion: MotionValue::settled(1.0),
+            lyrics_motion: MotionValue::settled(1.0),
+            settings_motion: MotionValue::settled(1.0),
+            last_settings_key: 0,
+            last_lyrics_overlay_open: false,
+            previous_visualizer_mode: None,
             import_stage_motion: MotionValue::settled(1.0),
             favorite_motion: None,
             last_navigation_key: 0,
@@ -4172,6 +4421,8 @@ impl FluxReady {
             closed: false,
         };
         gui.last_navigation_key = gui.navigation_key();
+        gui.last_settings_key = gui.settings_key();
+        gui.last_lyrics_overlay_open = gui.lyrics_overlay_open;
         gui.last_modal_open = gui.modal_is_open();
         gui.last_import_editor_open = gui.import_editor_is_open();
         gui
@@ -6461,8 +6712,18 @@ impl FluxReady {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let navigation_before = self.navigation_key();
         let task = self.update_inner(message.clone());
         self.after_update(&message);
+        if self.navigation_key() != navigation_before {
+            return Task::batch([
+                task,
+                iced::widget::operation::scroll_to(
+                    PAGE_SCROLL_ID,
+                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                ),
+            ]);
+        }
         task
     }
 
@@ -6487,6 +6748,57 @@ impl FluxReady {
         self.selected_lyrics.map(TrackId::get).hash(&mut hasher);
         self.track_editor.is_some().hash(&mut hasher);
         hasher.finish()
+    }
+
+    fn settings_key(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        hasher.write_u8(match self.controller.theme_preset() {
+            ThemePreset::Flux => 0,
+            ThemePreset::Midnight => 1,
+            ThemePreset::Slate => 2,
+            ThemePreset::Wine => 3,
+        });
+        hasher.write_u8(match self.controller.accent() {
+            Accent::Pink => 0,
+            Accent::Violet => 1,
+            Accent::Blue => 2,
+            Accent::Teal => 3,
+            Accent::Amber => 4,
+        });
+        self.controller.custom_accent().hash(&mut hasher);
+        hasher.write_u8(match self.controller.visualizer() {
+            VisualizerMode::Wave => 0,
+            VisualizerMode::Orbs => 1,
+            VisualizerMode::PixelWave => 2,
+        });
+        self.controller.reduced_motion().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn lyrics_overlay_progress(&self) -> f32 {
+        if self.controller.reduced_motion() {
+            1.0
+        } else {
+            self.lyrics_motion.value(Instant::now())
+        }
+    }
+
+    fn settings_progress(&self) -> f32 {
+        if self.controller.reduced_motion() {
+            1.0
+        } else {
+            self.settings_motion.value(Instant::now())
+        }
+    }
+
+    fn motion_settings_surface<'a>(
+        &'a self,
+        content: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let progress = self.settings_progress().clamp(0.0, 1.0);
+        let lift = (1.0 - progress) * 4.0;
+        let scale = 0.992 + 0.008 * progress;
+        motion_transform(content, iced::Vector::new(0.0, lift), scale)
     }
 
     fn modal_is_open(&self) -> bool {
@@ -6588,6 +6900,36 @@ impl FluxReady {
         (std::f32::consts::PI * progress).sin().max(0.0)
     }
 
+    fn card_motion<'a>(
+        &self,
+        content: impl Into<Element<'a, Message>>,
+        index: usize,
+    ) -> Element<'a, Message> {
+        let (lift, scale) = card_entrance(self.page_progress(), index);
+        motion_transform(content, iced::Vector::new(0.0, lift), scale)
+    }
+
+    fn list_row_motion<'a>(
+        &'a self,
+        content: impl Into<Element<'a, Message>>,
+        index: usize,
+    ) -> Element<'a, Message> {
+        let lift = list_row_entrance(self.page_progress(), index);
+        motion_transform(content, iced::Vector::new(0.0, lift), 1.0)
+    }
+
+    /// Shared entrance transform for centred dialog surfaces. The backdrop
+    /// stays fixed; only the card lifts and settles from 97.5% scale.
+    fn motion_dialog_surface<'a>(
+        &'a self,
+        content: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let progress = self.dialog_progress().clamp(0.0, 1.0);
+        let lift = (1.0 - progress) * 10.0;
+        let scale = 0.975 + 0.025 * progress;
+        motion_transform(content, iced::Vector::new(0.0, lift), scale)
+    }
+
     fn motion_is_animating(&self) -> bool {
         if self.controller.reduced_motion() {
             return false;
@@ -6601,6 +6943,8 @@ impl FluxReady {
             || self.player_track_motion.is_animating(now)
             || self.transport_motion.is_animating(now)
             || self.visualizer_motion.is_animating(now)
+            || self.lyrics_motion.is_animating(now)
+            || self.settings_motion.is_animating(now)
             || self.import_stage_motion.is_animating(now)
             || self
                 .favorite_motion
@@ -6629,6 +6973,13 @@ impl FluxReady {
             if self.visualizer_motion.value(now) < 1.0 {
                 self.visualizer_motion = MotionValue::settled(1.0);
             }
+            if self.lyrics_motion.value(now) < 1.0 {
+                self.lyrics_motion = MotionValue::settled(1.0);
+            }
+            if self.settings_motion.value(now) < 1.0 {
+                self.settings_motion = MotionValue::settled(1.0);
+            }
+            self.previous_visualizer_mode = None;
             if self.import_stage_motion.value(now) < 1.0 {
                 self.import_stage_motion = MotionValue::settled(1.0);
             }
@@ -6661,9 +7012,16 @@ impl FluxReady {
 
         let visualizer = self.controller.visualizer();
         if visualizer != self.last_visualizer_mode {
+            self.previous_visualizer_mode = Some(self.last_visualizer_mode);
             self.last_visualizer_mode = visualizer;
             self.visualizer_motion
                 .entrance(now, MOTION_STANDARD, MotionCurve::OutCubic);
+        }
+        if self.previous_visualizer_mode.is_some()
+            && !self.visualizer_motion.is_animating(now)
+            && self.visualizer_motion.value(now) >= 1.0
+        {
+            self.previous_visualizer_mode = None;
         }
 
         let stage = self
@@ -6680,6 +7038,19 @@ impl FluxReady {
                 MotionCurve::OutCubic,
             );
         }
+
+        let settings = self.settings_key();
+        if settings != self.last_settings_key {
+            self.last_settings_key = settings;
+            self.settings_motion
+                .entrance(now, MOTION_STANDARD, MotionCurve::OutCubic);
+        }
+
+        if self.lyrics_overlay_open && !self.last_lyrics_overlay_open {
+            self.lyrics_motion
+                .entrance(now, MOTION_STANDARD, MotionCurve::OutCubic);
+        }
+        self.last_lyrics_overlay_open = self.lyrics_overlay_open;
 
         let modal = self.modal_is_open();
         if modal && !self.last_modal_open {
@@ -11450,10 +11821,13 @@ impl FluxReady {
         let queue_progress = self.queue_progress();
         let queue_animating = queue_progress > 0.01;
         let page_offset = (1.0 - self.page_progress()).clamp(0.0, 1.0) * 10.0;
-        let central = container(self.central())
-            .padding(iced::Padding::default().top(page_offset))
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let central = container(motion_transform(
+            self.central(),
+            iced::Vector::new(0.0, page_offset),
+            1.0,
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill);
         let mut body = row![self.sidebar(), rule(), central]
             .height(Length::Fill)
             .width(Length::Fill);
@@ -11751,13 +12125,15 @@ impl FluxReady {
             .spacing(8)
             .align_y(Alignment::Center),
         );
-        let panel = container(scrollable(panel).height(Length::Fill))
-            .padding(16)
-            .width(Length::Fill)
-            .max_width(1_040.0)
-            .height(Length::Fill)
-            .max_height(720.0)
-            .style(import_panel_style);
+        let panel = self.motion_dialog_surface(
+            container(scrollable(panel).height(Length::Fill))
+                .padding(16)
+                .width(Length::Fill)
+                .max_width(1_040.0)
+                .height(Length::Fill)
+                .max_height(720.0)
+                .style(import_panel_style),
+        );
         stack([
             container(
                 iced::widget::Space::new()
@@ -12245,13 +12621,15 @@ impl FluxReady {
             .spacing(8)
             .align_y(Alignment::Center),
         );
-        let panel = container(scrollable(panel).height(Length::Fill))
-            .padding(16)
-            .width(Length::Fill)
-            .max_width(1_040.0)
-            .height(Length::Fill)
-            .max_height(720.0)
-            .style(import_panel_style);
+        let panel = self.motion_dialog_surface(
+            container(scrollable(panel).height(Length::Fill))
+                .padding(16)
+                .width(Length::Fill)
+                .max_width(1_040.0)
+                .height(Length::Fill)
+                .max_height(720.0)
+                .style(import_panel_style),
+        );
         stack([
             container(
                 iced::widget::Space::new()
@@ -12346,11 +12724,13 @@ impl FluxReady {
             .spacing(8),
         );
         container(
-            container(body)
-                .padding(18)
-                .width(Length::Fill)
-                .max_width(580.0)
-                .style(import_panel_style),
+            self.motion_dialog_surface(
+                container(body)
+                    .padding(18)
+                    .width(Length::Fill)
+                    .max_width(580.0)
+                    .style(import_panel_style),
+            ),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -12565,15 +12945,20 @@ impl FluxReady {
         )
         .on_press(Message::TrackMenuClose);
         let (anchor_x, anchor_y) = self.track_menu_anchor(id);
-        let rise = (1.0 - self.menu_progress()).clamp(0.0, 1.0) * 8.0;
+        let progress = self.menu_progress().clamp(0.0, 1.0);
+        let rise = (1.0 - progress) * 8.0;
         stack([
             backdrop.into(),
             container(
                 column![
-                    iced::widget::Space::new().height(Length::Fixed(anchor_y + rise)),
+                    iced::widget::Space::new().height(Length::Fixed(anchor_y)),
                     row![
                         iced::widget::Space::new().width(Length::Fixed(anchor_x)),
-                        panel,
+                        motion_transform(
+                            panel,
+                            iced::Vector::new(0.0, rise),
+                            0.985 + 0.015 * progress,
+                        ),
                     ],
                 ]
                 .width(Length::Fill)
@@ -12682,16 +13067,10 @@ impl FluxReady {
             ]
             .spacing(8),
         );
-        let lift = (1.0 - self.dialog_progress()).clamp(0.0, 1.0) * 10.0;
-        let dialog = container(body.padding(iced::Padding {
-            top: 24.0 + lift,
-            right: 24.0,
-            bottom: 24.0,
-            left: 24.0,
-        }))
-        .width(Length::Fixed(560.0))
-        .style(card_style);
-        container(dialog)
+        let dialog = container(body.padding(24))
+            .width(Length::Fixed(560.0))
+            .style(card_style);
+        container(self.motion_dialog_surface(dialog))
             .width(Length::Fill)
             .height(Length::Fill)
             .center(Length::Fill)
@@ -12837,18 +13216,12 @@ impl FluxReady {
             ]
             .spacing(8),
         );
-        let lift = (1.0 - self.dialog_progress()).clamp(0.0, 1.0) * 10.0;
         let dialog = container(body)
-            .padding(iced::Padding {
-                top: 24.0 + lift,
-                right: 24.0,
-                bottom: 24.0,
-                left: 24.0,
-            })
+            .padding(24)
             .width(Length::Fixed(680.0))
             .max_height(860.0)
             .style(card_style);
-        container(dialog)
+        container(self.motion_dialog_surface(dialog))
             .width(Length::Fill)
             .height(Length::Fill)
             .center(Length::Fill)
@@ -12887,14 +13260,10 @@ impl FluxReady {
                 | ImportUiStage::Failed
         ) && manager.browser.is_none();
         let stage_padding = if windowed { 24.0 } else { 16.0 };
-        let stage_lift = (1.0 - self.import_stage_progress()).clamp(0.0, 1.0) * 8.0;
+        let stage_progress = self.import_stage_progress().clamp(0.0, 1.0);
+        let stage_lift = (1.0 - stage_progress) * 8.0;
         let panel = container(panel)
-            .padding(iced::Padding {
-                top: stage_padding + stage_lift,
-                right: stage_padding,
-                bottom: stage_padding,
-                left: stage_padding,
-            })
+            .padding(stage_padding)
             .width(Length::Fill)
             .max_width(if windowed {
                 1_400.0
@@ -12920,7 +13289,11 @@ impl FluxReady {
         } else {
             panel.style(import_panel_style)
         };
-        let panel: Element<'_, Message> = panel.into();
+        let panel: Element<'_, Message> = motion_transform(
+            panel,
+            iced::Vector::new(0.0, stage_lift),
+            0.992 + 0.008 * stage_progress,
+        );
         if manager.artist_editor.is_some() {
             modal_stack(panel, self.import_artist_editor_view())
         } else if manager.album_editor.is_some() {
@@ -12945,17 +13318,14 @@ impl FluxReady {
             .style(modal_backdrop_style),
         )
         .on_press(Message::ImportNoop);
-        stack([
-            backdrop.into(),
+        let panel = self.motion_dialog_surface(
             container(self.import_panel(false))
                 .padding(18)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .center(Length::Fill)
-                .into(),
-        ])
-        .height(Length::Fill)
-        .into()
+                .center(Length::Fill),
+        );
+        stack([backdrop.into(), panel]).height(Length::Fill).into()
     }
 
     /// Content for the native Import window. It shares the exact same panel
@@ -16040,7 +16410,7 @@ impl FluxReady {
             );
             content = content.push(
                 row![
-                    section("APPEARANCE", appearance_card.into()),
+                    section("APPEARANCE", self.motion_settings_surface(appearance_card),),
                     section("KEYBOARD", shortcut_card.into()),
                 ]
                 .spacing(16),
@@ -16048,7 +16418,10 @@ impl FluxReady {
         } else {
             content = content.push(section("PLAYBACK", card.into()));
             content = content.push(section("AUDIO OUTPUT", audio_card.into()));
-            content = content.push(section("APPEARANCE", appearance_card.into()));
+            content = content.push(section(
+                "APPEARANCE",
+                self.motion_settings_surface(appearance_card),
+            ));
             content = content.push(section("KEYBOARD", shortcut_card.into()));
         }
         content = content.push(
@@ -16063,7 +16436,7 @@ impl FluxReady {
             .width(Length::Fill)
             .max_width(1_080.0)
             .padding([8, 20]);
-        container(scrollable(page).height(Length::Fill))
+        container(page_scrollable(page).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
             .center_x(Length::Fill)
@@ -17332,7 +17705,7 @@ impl FluxReady {
 
         container(
             column![
-                scrollable(body).height(Length::Fill),
+                page_scrollable(body).height(Length::Fill),
                 horizontal_rule(),
                 container(footer).padding([10, 0]).width(Length::Fill),
             ]
@@ -17477,6 +17850,7 @@ impl FluxReady {
         }
 
         let mut grid = column![].spacing(10);
+        let mut card_index = 0usize;
         for chunk in groups[..end].chunks(columns) {
             let mut grid_row = row![].spacing(10);
             for (key, count) in chunk {
@@ -17505,35 +17879,39 @@ impl FluxReady {
                 };
                 let open_key = key.clone();
                 grid_row = grid_row.push(
-                    button(
-                        column![
-                            container(avatar).width(Length::Fill).center_x(Length::Fill),
-                            clipped_card_text(&display_name, 22, ts(FONT_TITLE), text_color()),
-                            clipped_card_text(&subtitle, 28, ts(FONT_LABEL), muted_color()),
-                            iced::widget::Space::new().height(Length::Fill),
-                            row![
-                                text(if artist_id.is_some() {
-                                    "Open artist"
-                                } else {
-                                    "Review tracks"
-                                })
-                                .size(ts(FONT_LABEL))
-                                .color(muted_color())
-                                .width(Length::Fill),
-                                icons::icon::<Message>(Icon::Forward, 13.0, muted_color()),
+                    self.card_motion(
+                        button(
+                            column![
+                                container(avatar).width(Length::Fill).center_x(Length::Fill),
+                                clipped_card_text(&display_name, 22, ts(FONT_TITLE), text_color()),
+                                clipped_card_text(&subtitle, 28, ts(FONT_LABEL), muted_color()),
+                                iced::widget::Space::new().height(Length::Fill),
+                                row![
+                                    text(if artist_id.is_some() {
+                                        "Open artist"
+                                    } else {
+                                        "Review tracks"
+                                    })
+                                    .size(ts(FONT_LABEL))
+                                    .color(muted_color())
+                                    .width(Length::Fill),
+                                    icons::icon::<Message>(Icon::Forward, 13.0, muted_color()),
+                                ]
+                                .align_y(Alignment::Center),
                             ]
-                            .align_y(Alignment::Center),
-                        ]
-                        .spacing(7)
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                    )
-                    .width(Length::FillPortion(1))
-                    .height(Length::Fixed(ts(ARTIST_CARD_HEIGHT)))
-                    .padding(CARD_PADDING)
-                    .style(group_style)
-                    .on_press(Message::SelectGroup(Some(open_key))),
+                            .spacing(7)
+                            .width(Length::Fill)
+                            .height(Length::Fill),
+                        )
+                        .width(Length::FillPortion(1))
+                        .height(Length::Fixed(ts(ARTIST_CARD_HEIGHT)))
+                        .padding(CARD_PADDING)
+                        .style(group_style)
+                        .on_press(Message::SelectGroup(Some(open_key))),
+                        card_index,
+                    ),
                 );
+                card_index += 1;
             }
             for _ in chunk.len()..columns {
                 grid_row = grid_row.push(iced::widget::Space::new().width(Length::FillPortion(1)));
@@ -17550,7 +17928,7 @@ impl FluxReady {
             .align_y(Alignment::Center),
         );
         content = content.push(
-            scrollable(grid)
+            page_scrollable(grid)
                 .height(Length::Fill)
                 .on_scroll(|viewport| Message::GroupScrolled(viewport.relative_offset().y)),
         );
@@ -17567,6 +17945,7 @@ impl FluxReady {
         let columns = self.track_grid_columns();
 
         let mut grid = column![].spacing(10);
+        let mut card_index = 0usize;
         for chunk in groups[..end].chunks(columns) {
             let mut grid_row = row![].spacing(10);
             for (key, count) in chunk {
@@ -17574,41 +17953,50 @@ impl FluxReady {
                 let album_id = raw.parse::<u64>().ok().map(AlbumId::new);
                 let Some(album_id) = album_id else {
                     grid_row = grid_row.push(
-                        button(
-                            column![
-                                icon_tile(Icon::Albums, 150.0, surface_hi_color(), muted_color()),
-                                clipped_card_text(
-                                    "Standalone tracks",
-                                    24,
-                                    ts(FONT_TITLE),
-                                    text_color()
-                                ),
-                                clipped_card_text(
-                                    &format!("{} · no Album", pluralize(*count, "track")),
-                                    28,
-                                    ts(FONT_LABEL),
-                                    muted_color(),
-                                ),
-                                iced::widget::Space::new().height(Length::Fill),
-                                row![
-                                    text("Review tracks")
-                                        .size(ts(FONT_LABEL))
-                                        .color(muted_color())
-                                        .width(Length::Fill),
-                                    icons::icon::<Message>(Icon::Forward, 13.0, muted_color()),
+                        self.card_motion(
+                            button(
+                                column![
+                                    icon_tile(
+                                        Icon::Albums,
+                                        150.0,
+                                        surface_hi_color(),
+                                        muted_color()
+                                    ),
+                                    clipped_card_text(
+                                        "Standalone tracks",
+                                        24,
+                                        ts(FONT_TITLE),
+                                        text_color()
+                                    ),
+                                    clipped_card_text(
+                                        &format!("{} · no Album", pluralize(*count, "track")),
+                                        28,
+                                        ts(FONT_LABEL),
+                                        muted_color(),
+                                    ),
+                                    iced::widget::Space::new().height(Length::Fill),
+                                    row![
+                                        text("Review tracks")
+                                            .size(ts(FONT_LABEL))
+                                            .color(muted_color())
+                                            .width(Length::Fill),
+                                        icons::icon::<Message>(Icon::Forward, 13.0, muted_color()),
+                                    ]
+                                    .align_y(Alignment::Center),
                                 ]
-                                .align_y(Alignment::Center),
-                            ]
-                            .spacing(7)
-                            .width(Length::Fill)
-                            .height(Length::Fill),
-                        )
-                        .width(Length::FillPortion(1))
-                        .height(Length::Fixed(ts(ALBUM_CARD_HEIGHT)))
-                        .padding(CARD_PADDING)
-                        .style(group_style)
-                        .on_press(Message::SelectGroup(Some(key.clone()))),
+                                .spacing(7)
+                                .width(Length::Fill)
+                                .height(Length::Fill),
+                            )
+                            .width(Length::FillPortion(1))
+                            .height(Length::Fixed(ts(ALBUM_CARD_HEIGHT)))
+                            .padding(CARD_PADDING)
+                            .style(group_style)
+                            .on_press(Message::SelectGroup(Some(key.clone()))),
+                            card_index,
+                        ),
                     );
+                    card_index += 1;
                     continue;
                 };
                 let Some(album) = self.controller.album(album_id) else {
@@ -17627,40 +18015,46 @@ impl FluxReady {
                 };
                 let open_key = key.clone();
                 grid_row = grid_row.push(
-                    button(
-                        column![
-                            container(
-                                self.album_artwork(Some(album_id), 150.0, ContentFit::Cover,)
-                            )
-                            .width(Length::Fill)
-                            .center_x(Length::Fill),
-                            clipped_card_text(&album.title, 24, ts(FONT_TITLE), text_color()),
-                            clipped_card_text(&relation, 28, ts(FONT_LABEL), muted_color()),
-                            iced::widget::Space::new().height(Length::Fill),
-                            row![
-                                text(format!(
-                                    "{} · {}",
-                                    release_type_label(album.release_type),
-                                    pluralize(*count, "track")
+                    self.card_motion(
+                        button(
+                            column![
+                                container(self.album_artwork(
+                                    Some(album_id),
+                                    150.0,
+                                    ContentFit::Cover,
                                 ))
-                                .size(ts(FONT_LABEL))
-                                .color(muted_color())
-                                .width(Length::Fill),
-                                icons::icon::<Message>(Icon::Forward, 13.0, muted_color()),
+                                .width(Length::Fill)
+                                .center_x(Length::Fill),
+                                clipped_card_text(&album.title, 24, ts(FONT_TITLE), text_color()),
+                                clipped_card_text(&relation, 28, ts(FONT_LABEL), muted_color()),
+                                iced::widget::Space::new().height(Length::Fill),
+                                row![
+                                    text(format!(
+                                        "{} · {}",
+                                        release_type_label(album.release_type),
+                                        pluralize(*count, "track")
+                                    ))
+                                    .size(ts(FONT_LABEL))
+                                    .color(muted_color())
+                                    .width(Length::Fill),
+                                    icons::icon::<Message>(Icon::Forward, 13.0, muted_color()),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
                             ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                        ]
-                        .spacing(7)
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                    )
-                    .width(Length::FillPortion(1))
-                    .height(Length::Fixed(ts(ALBUM_CARD_HEIGHT)))
-                    .padding(CARD_PADDING)
-                    .style(group_style)
-                    .on_press(Message::SelectGroup(Some(open_key))),
+                            .spacing(7)
+                            .width(Length::Fill)
+                            .height(Length::Fill),
+                        )
+                        .width(Length::FillPortion(1))
+                        .height(Length::Fixed(ts(ALBUM_CARD_HEIGHT)))
+                        .padding(CARD_PADDING)
+                        .style(group_style)
+                        .on_press(Message::SelectGroup(Some(open_key))),
+                        card_index,
+                    ),
                 );
+                card_index += 1;
             }
             for _ in chunk.len()..columns {
                 grid_row = grid_row.push(iced::widget::Space::new().width(Length::FillPortion(1)));
@@ -17677,7 +18071,7 @@ impl FluxReady {
             .align_y(Alignment::Center),
         );
         content = content.push(
-            scrollable(grid)
+            page_scrollable(grid)
                 .height(Length::Fill)
                 .on_scroll(|viewport| Message::GroupScrolled(viewport.relative_offset().y)),
         );
@@ -17715,7 +18109,7 @@ impl FluxReady {
         let end = total.min(self.group_limit.max(GROUP_PAGE_SIZE));
 
         let mut list = column![].spacing(7);
-        for (key, count) in &groups[..end] {
+        for (index, (key, count)) in groups[..end].iter().enumerate() {
             let mut title = group_title(self.view, key);
             if self.view == LibraryView::Artists {
                 let (_, raw) = artist_key_parts(key);
@@ -17813,11 +18207,14 @@ impl FluxReady {
             .align_y(Alignment::Center);
 
             list = list.push(
-                button(row)
-                    .width(Length::Fill)
-                    .padding(10)
-                    .style(group_style)
-                    .on_press(Message::SelectGroup(Some(key.clone()))),
+                self.list_row_motion(
+                    button(row)
+                        .width(Length::Fill)
+                        .padding(10)
+                        .style(group_style)
+                        .on_press(Message::SelectGroup(Some(key.clone()))),
+                    index,
+                ),
             );
         }
 
@@ -17832,7 +18229,7 @@ impl FluxReady {
             );
         }
         content = content.push(
-            scrollable(list)
+            page_scrollable(list)
                 .height(Length::Fill)
                 .on_scroll(|viewport| Message::GroupScrolled(viewport.relative_offset().y)),
         );
@@ -18682,7 +19079,7 @@ impl FluxReady {
             .size(ts(10.5))
             .color(muted_color()),
         );
-        scrollable(body).height(Length::Fill).into()
+        page_scrollable(body).height(Length::Fill).into()
     }
 
     fn playlist_cover(&self, track_ids: &[TrackId], size: f32) -> Element<'_, Message> {
@@ -18857,7 +19254,7 @@ impl FluxReady {
             }
             grid = grid.push(grid_row);
         }
-        body = body.push(scrollable(grid).height(Length::Fill));
+        body = body.push(page_scrollable(grid).height(Length::Fill));
         body.height(Length::Fill).into()
     }
 
@@ -19090,7 +19487,8 @@ impl FluxReady {
         }
         rows = rows.push(queue_gap_line(target_gap == Some(end)));
         body = body.push(
-            mouse_area(scrollable(rows).height(Length::Fill)).on_exit(Message::PlaylistDragLeave),
+            mouse_area(page_scrollable(rows).height(Length::Fill))
+                .on_exit(Message::PlaylistDragLeave),
         );
         body = body.push(catalogue_footer(end, count, "Track"));
         body.height(Length::Fill).into()
@@ -19128,18 +19526,14 @@ impl FluxReady {
             ]
             .spacing(8),
         );
-        let lift = (1.0 - self.dialog_progress()).clamp(0.0, 1.0) * 10.0;
         container(
-            container(content)
-                .padding(iced::Padding {
-                    top: 18.0 + lift,
-                    right: 18.0,
-                    bottom: 18.0,
-                    left: 18.0,
-                })
-                .width(Length::Fill)
-                .max_width(520.0)
-                .style(import_panel_style),
+            self.motion_dialog_surface(
+                container(content)
+                    .padding(18)
+                    .width(Length::Fill)
+                    .max_width(520.0)
+                    .style(import_panel_style),
+            ),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -19716,7 +20110,7 @@ impl FluxReady {
                 .on_press(Message::LyricsSelect(*id)),
             );
         }
-        body = body.push(scrollable(list).height(Length::Fill));
+        body = body.push(page_scrollable(list).height(Length::Fill));
         body = body.push(pagination_footer(page, pages, start, end, total));
         body.height(Length::Fill).into()
     }
@@ -19880,7 +20274,7 @@ impl FluxReady {
                             lines.push(text(line.text.clone()).size(ts(12.5)).color(text_color()));
                     }
                 }
-                body = body.push(scrollable(lines).height(Length::Fill));
+                body = body.push(page_scrollable(lines).height(Length::Fill));
             } else {
                 let lines = document
                     .lines
@@ -19889,7 +20283,7 @@ impl FluxReady {
                         Element::from(text(line.text.clone()).size(ts(13.5)).color(text_color()))
                     })
                     .collect::<Vec<_>>();
-                body = body.push(scrollable(column![].extend(lines)).height(Length::Fill));
+                body = body.push(page_scrollable(column![].extend(lines)).height(Length::Fill));
             }
             body = body.push(
                 text("Playback highlighting follows the actual player position without changing the saved lyrics.")
@@ -20116,7 +20510,7 @@ impl FluxReady {
                     }),
             );
         }
-        body = body.push(scrollable(rows).height(Length::Fill));
+        body = body.push(page_scrollable(rows).height(Length::Fill));
         body = body.push(
             row![
                 button(text("Add line").size(ts(11.5)))
@@ -20199,7 +20593,7 @@ impl FluxReady {
                         Element::from(text(line.text.clone()).size(ts(14.5)).color(text_color()))
                     })
                     .collect::<Vec<_>>();
-                body = body.push(scrollable(column![].extend(lines)).height(Length::Fill));
+                body = body.push(page_scrollable(column![].extend(lines)).height(Length::Fill));
             } else {
                 let current_event = current_track
                     .then(|| document.current_event_index(position_ms))
@@ -20356,19 +20750,15 @@ impl FluxReady {
             ]
             .spacing(8),
         );
-        let lift = (1.0 - self.dialog_progress()).clamp(0.0, 1.0) * 10.0;
         container(
-            container(body)
-                .padding(iced::Padding {
-                    top: 18.0 + lift,
-                    right: 18.0,
-                    bottom: 18.0,
-                    left: 18.0,
-                })
-                .width(Length::Fill)
-                .max_width(720.0)
-                .max_height(560.0)
-                .style(import_panel_style),
+            self.motion_dialog_surface(
+                container(body)
+                    .padding(18)
+                    .width(Length::Fill)
+                    .max_width(720.0)
+                    .max_height(560.0)
+                    .style(import_panel_style),
+            ),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -20689,7 +21079,7 @@ impl FluxReady {
         }
     }
 
-    fn dashboard_media_card(&self, id: TrackId) -> Element<'_, Message> {
+    fn dashboard_media_card(&self, id: TrackId, index: usize) -> Element<'_, Message> {
         let Some(track) = self.controller.track(id) else {
             return iced::widget::Space::new().height(0).into();
         };
@@ -20699,31 +21089,35 @@ impl FluxReady {
             .track_duration_hint(id)
             .map(format_duration)
             .unwrap_or_else(|| "--:--".to_owned());
-        button(
-            column![
-                container(self.track_artwork(id, album, 84.0, ContentFit::Cover))
-                    .width(Length::Fill)
-                    .center_x(Length::Fill),
-                clipped_card_text(track.title(), 22, ts(FONT_BODY), text_color()),
-                clipped_card_text(&display_artist(track), 24, ts(FONT_LABEL), muted_color()),
-                iced::widget::Space::new().height(Length::Fill),
-                row![
-                    text(duration).size(ts(FONT_LABEL)).color(muted_color()),
-                    iced::widget::Space::new().width(Length::Fill),
-                    icons::icon::<Message>(Icon::Play, 12.0, accent()),
+        let (lift, scale) = card_entrance(self.page_progress(), index);
+        motion_transform(
+            button(
+                column![
+                    container(self.track_artwork(id, album, 84.0, ContentFit::Cover))
+                        .width(Length::Fill)
+                        .center_x(Length::Fill),
+                    clipped_card_text(track.title(), 22, ts(FONT_BODY), text_color()),
+                    clipped_card_text(&display_artist(track), 24, ts(FONT_LABEL), muted_color(),),
+                    iced::widget::Space::new().height(Length::Fill),
+                    row![
+                        text(duration).size(ts(FONT_LABEL)).color(muted_color()),
+                        iced::widget::Space::new().width(Length::Fill),
+                        icons::icon::<Message>(Icon::Play, 12.0, accent()),
+                    ]
+                    .align_y(Alignment::Center),
                 ]
-                .align_y(Alignment::Center),
-            ]
-            .spacing(GAP_XS)
-            .width(Length::Fill)
-            .height(Length::Fill),
+                .spacing(GAP_XS)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
+            .width(Length::Fixed(self.media_card_width()))
+            .height(Length::Fixed(ts(DASHBOARD_CARD_HEIGHT)))
+            .padding(10)
+            .style(group_style)
+            .on_press(Message::PlayTrack(id)),
+            iced::Vector::new(0.0, lift),
+            scale,
         )
-        .width(Length::Fixed(self.media_card_width()))
-        .height(Length::Fixed(ts(DASHBOARD_CARD_HEIGHT)))
-        .padding(10)
-        .style(group_style)
-        .on_press(Message::PlayTrack(id))
-        .into()
     }
 
     fn dashboard_section<'a>(
@@ -20982,8 +21376,8 @@ impl FluxReady {
                     .color(muted_color()),
             );
         } else {
-            for id in recent_ids {
-                recent_cards = recent_cards.push(self.dashboard_media_card(id));
+            for (index, id) in recent_ids.into_iter().enumerate() {
+                recent_cards = recent_cards.push(self.dashboard_media_card(id, index));
             }
         }
 
@@ -21001,8 +21395,8 @@ impl FluxReady {
                     .color(muted_color()),
             );
         } else {
-            for id in recent_added_ids {
-                added_cards = added_cards.push(self.dashboard_media_card(id));
+            for (index, id) in recent_added_ids.into_iter().enumerate() {
+                added_cards = added_cards.push(self.dashboard_media_card(id, index));
             }
         }
 
@@ -21111,7 +21505,7 @@ impl FluxReady {
                     .color(muted_color()),
             );
         }
-        scrollable(container(body).padding([0, 12]))
+        page_scrollable(container(body).padding([0, 12]))
             .height(Length::Fill)
             .into()
     }
@@ -21133,6 +21527,7 @@ impl FluxReady {
         .spacing(4);
         let mut grid = column![].spacing(10);
         let collections = SmartCollection::ALL;
+        let mut card_index = 0usize;
         for chunk in collections.chunks(columns) {
             let mut grid_row = row![].spacing(10);
             for collection in chunk {
@@ -21149,52 +21544,56 @@ impl FluxReady {
                     preview
                 };
                 grid_row = grid_row.push(
-                    button(
-                        column![
-                            row![
-                                icon_tile(
-                                    smart_collection_icon(*collection),
-                                    40.0,
-                                    surface_hi_color(),
-                                    accent()
-                                ),
-                                iced::widget::Space::new().width(Length::Fill),
-                                text(format!("{}", ids.len()))
-                                    .size(ts(FONT_SECTION))
-                                    .color(accent()),
+                    self.card_motion(
+                        button(
+                            column![
+                                row![
+                                    icon_tile(
+                                        smart_collection_icon(*collection),
+                                        40.0,
+                                        surface_hi_color(),
+                                        accent()
+                                    ),
+                                    iced::widget::Space::new().width(Length::Fill),
+                                    text(format!("{}", ids.len()))
+                                        .size(ts(FONT_SECTION))
+                                        .color(accent()),
+                                ]
+                                .align_y(Alignment::Center),
+                                text(collection.label())
+                                    .size(ts(FONT_TITLE))
+                                    .color(text_color()),
+                                clipped_card_text(&subtitle, 56, ts(FONT_META), muted_color()),
+                                iced::widget::Space::new().height(Length::Fill),
+                                row![
+                                    text(pluralize(ids.len(), "track"))
+                                        .size(ts(FONT_LABEL))
+                                        .color(muted_color())
+                                        .width(Length::Fill),
+                                    icons::icon::<Message>(Icon::Forward, 15.0, muted_color()),
+                                ]
+                                .align_y(Alignment::Center),
                             ]
-                            .align_y(Alignment::Center),
-                            text(collection.label())
-                                .size(ts(FONT_TITLE))
-                                .color(text_color()),
-                            clipped_card_text(&subtitle, 56, ts(FONT_META), muted_color()),
-                            iced::widget::Space::new().height(Length::Fill),
-                            row![
-                                text(pluralize(ids.len(), "track"))
-                                    .size(ts(FONT_LABEL))
-                                    .color(muted_color())
-                                    .width(Length::Fill),
-                                icons::icon::<Message>(Icon::Forward, 15.0, muted_color()),
-                            ]
-                            .align_y(Alignment::Center),
-                        ]
-                        .spacing(8)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .padding(12),
-                    )
-                    .width(Length::FillPortion(1))
-                    .height(Length::Fixed(ts(COLLECTION_CARD_HEIGHT)))
-                    .style(group_style)
-                    .on_press(Message::CollectionSelect(*collection)),
+                            .spacing(8)
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .padding(12),
+                        )
+                        .width(Length::FillPortion(1))
+                        .height(Length::Fixed(ts(COLLECTION_CARD_HEIGHT)))
+                        .style(group_style)
+                        .on_press(Message::CollectionSelect(*collection)),
+                        card_index,
+                    ),
                 );
+                card_index += 1;
             }
             for _ in chunk.len()..columns {
                 grid_row = grid_row.push(iced::widget::Space::new().width(Length::FillPortion(1)));
             }
             grid = grid.push(grid_row);
         }
-        body = body.push(scrollable(container(grid).padding([0, 12])).height(Length::Fill));
+        body = body.push(page_scrollable(container(grid).padding([0, 12])).height(Length::Fill));
         body.height(Length::Fill).into()
     }
 
@@ -21533,7 +21932,7 @@ impl FluxReady {
                 .align_y(Alignment::Center),
             );
         }
-        container(scrollable(body).height(Length::Fill))
+        container(page_scrollable(body).height(Length::Fill))
             .padding(16)
             .width(Length::Fill)
             .into()
@@ -22074,7 +22473,7 @@ impl FluxReady {
                 );
             }
             body = body.push(
-                container(scrollable(list).height(Length::Fill))
+                container(page_scrollable(list).height(Length::Fill))
                     .padding(6)
                     .style(card_style),
             );
@@ -22095,7 +22494,7 @@ impl FluxReady {
                 .align_y(Alignment::Center),
             );
         }
-        container(scrollable(body).height(Length::Fill))
+        container(page_scrollable(body).height(Length::Fill))
             .padding(16)
             .width(Length::Fill)
             .into()
@@ -22159,6 +22558,7 @@ impl FluxReady {
         }
 
         let mut grid = column![].spacing(10);
+        let mut card_index = 0usize;
         for chunk in rows[..end].chunks(columns) {
             let mut grid_row = row![].spacing(10);
             for id in chunk {
@@ -22195,42 +22595,48 @@ impl FluxReady {
                     footer = footer.push(text("PLAYING").size(ts(9.5)).color(accent()));
                 }
                 grid_row = grid_row.push(
-                    button(
-                        column![
-                            container(self.track_artwork(*id, album, 150.0, ContentFit::Cover,))
+                    self.card_motion(
+                        button(
+                            column![
+                                container(
+                                    self.track_artwork(*id, album, 150.0, ContentFit::Cover,)
+                                )
                                 .width(Length::Fill)
                                 .center_x(Length::Fill),
-                            clipped_card_text(
-                                track.title(),
-                                24,
-                                ts(FONT_TITLE),
-                                if playing { accent() } else { text_color() },
-                            ),
-                            clipped_card_text(
-                                &display_artist(track),
-                                24,
-                                ts(FONT_META),
-                                muted_color()
-                            ),
-                            clipped_card_text(
-                                &display_album(track),
-                                24,
-                                ts(FONT_LABEL),
-                                muted_color()
-                            ),
-                            iced::widget::Space::new().height(Length::Fill),
-                            footer,
-                        ]
-                        .spacing(5)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .padding(9),
-                    )
-                    .width(Length::FillPortion(1))
-                    .height(Length::Fixed(ts(TRACK_CARD_HEIGHT)))
-                    .style(track_card_style(selected, playing))
-                    .on_press(Message::PlayTrack(*id)),
+                                clipped_card_text(
+                                    track.title(),
+                                    24,
+                                    ts(FONT_TITLE),
+                                    if playing { accent() } else { text_color() },
+                                ),
+                                clipped_card_text(
+                                    &display_artist(track),
+                                    24,
+                                    ts(FONT_META),
+                                    muted_color()
+                                ),
+                                clipped_card_text(
+                                    &display_album(track),
+                                    24,
+                                    ts(FONT_LABEL),
+                                    muted_color()
+                                ),
+                                iced::widget::Space::new().height(Length::Fill),
+                                footer,
+                            ]
+                            .spacing(5)
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .padding(9),
+                        )
+                        .width(Length::FillPortion(1))
+                        .height(Length::Fixed(ts(TRACK_CARD_HEIGHT)))
+                        .style(track_card_style(selected, playing))
+                        .on_press(Message::PlayTrack(*id)),
+                        card_index,
+                    ),
                 );
+                card_index += 1;
             }
             for _ in chunk.len()..columns {
                 grid_row = grid_row.push(iced::widget::Space::new().width(Length::FillPortion(1)));
@@ -22238,7 +22644,7 @@ impl FluxReady {
             grid = grid.push(grid_row);
         }
         content = content.push(
-            scrollable(grid)
+            page_scrollable(grid)
                 .height(Length::Fill)
                 .on_scroll(|viewport| Message::TrackScrolled(viewport.relative_offset().y)),
         );
@@ -22342,32 +22748,37 @@ impl FluxReady {
                 continue;
             };
             let resource = resource_badge(self.controller.track_audio_resource_state(*id));
-            list = list.push(track_row(
-                offset + 1,
-                *id,
-                self.track_artwork(
-                    *id,
-                    self.controller.track_album_id(*id),
-                    48.0,
-                    ContentFit::Cover,
+            list = list.push(
+                self.list_row_motion(
+                    track_row(
+                        offset + 1,
+                        *id,
+                        self.track_artwork(
+                            *id,
+                            self.controller.track_album_id(*id),
+                            48.0,
+                            ContentFit::Cover,
+                        ),
+                        self.controller.track_duration_hint(*id),
+                        track,
+                        &self.credit_display(*id),
+                        TrackRowState {
+                            current,
+                            resource,
+                            checked: self.selected_tracks.contains(id),
+                            focused: self.focused_track == Some(*id),
+                            rating: self.controller.rating(*id).and_then(|rating| rating.rating),
+                            favorite: self
+                                .controller
+                                .rating(*id)
+                                .is_some_and(|rating| rating.favorite),
+                            favorite_pulse: self.favorite_pulse(*id),
+                        },
+                        self.window_width < 1_020.0,
+                    ),
+                    offset,
                 ),
-                self.controller.track_duration_hint(*id),
-                track,
-                &self.credit_display(*id),
-                TrackRowState {
-                    current,
-                    resource,
-                    checked: self.selected_tracks.contains(id),
-                    focused: self.focused_track == Some(*id),
-                    rating: self.controller.rating(*id).and_then(|rating| rating.rating),
-                    favorite: self
-                        .controller
-                        .rating(*id)
-                        .is_some_and(|rating| rating.favorite),
-                    favorite_pulse: self.favorite_pulse(*id),
-                },
-                self.window_width < 1_020.0,
-            ));
+            );
         }
 
         let mut content = column![].spacing(8);
@@ -22418,7 +22829,7 @@ impl FluxReady {
         content = content.push(header);
         content = content.push(horizontal_rule());
         content = content.push(
-            scrollable(list)
+            page_scrollable(list)
                 .height(Length::Fill)
                 .on_scroll(|viewport| Message::TrackScrolled(viewport.relative_offset().y)),
         );
@@ -23014,7 +23425,7 @@ impl FluxReady {
                 migration_body,
             ));
         }
-        scrollable(setup).height(Length::Fill).into()
+        page_scrollable(setup).height(Length::Fill).into()
     }
 
     fn lyrics_overlay(&self) -> Element<'_, Message> {
@@ -23142,16 +23553,23 @@ impl FluxReady {
             .style(modal_backdrop_style),
         )
         .on_press(Message::ToggleLyricsOverlay);
+        let progress = self.lyrics_overlay_progress().clamp(0.0, 1.0);
+        let slide = (1.0 - progress) * 22.0;
+        let lyrics_panel = container(panel)
+            .width(Length::Fixed(360.0))
+            .height(Length::Fill)
+            .padding(16)
+            .style(import_panel_style);
         stack([
             backdrop.into(),
             container(
                 row![
                     iced::widget::Space::new().width(Length::Fill),
-                    container(panel)
-                        .width(Length::Fixed(360.0))
-                        .height(Length::Fill)
-                        .padding(16)
-                        .style(import_panel_style),
+                    motion_transform(
+                        lyrics_panel,
+                        iced::Vector::new(slide, 0.0),
+                        0.985 + 0.015 * progress,
+                    ),
                 ]
                 .height(Length::Fill),
             )
@@ -23165,8 +23583,9 @@ impl FluxReady {
     }
 
     fn queue_overlay(&self) -> Element<'_, Message> {
-        let progress = self.queue_progress();
-        let slide = (1.0 - progress).clamp(0.0, 1.0) * 28.0;
+        let progress = self.queue_progress().clamp(0.0, 1.0);
+        let slide = (1.0 - progress) * 28.0;
+        let scale = 0.985 + 0.015 * progress;
         let backdrop = mouse_area(
             container(
                 iced::widget::Space::new()
@@ -23183,8 +23602,7 @@ impl FluxReady {
             container(
                 row![
                     iced::widget::Space::new().width(Length::Fill),
-                    self.queue_panel(true),
-                    iced::widget::Space::new().width(Length::Fixed(slide)),
+                    motion_transform(self.queue_panel(true), iced::Vector::new(slide, 0.0), scale,),
                 ]
                 .height(Length::Fill),
             )
@@ -23705,6 +24123,33 @@ impl FluxReady {
 
     /// Flow's real-time oscilloscope, fed by post-gain output samples
     /// captured through the engine's lock-free waveform tap.
+    fn visualizer_layer(&self, mode: VisualizerMode, reveal: f32) -> Element<'_, Message> {
+        match mode {
+            VisualizerMode::Wave => FlowOscilloscope {
+                samples: self.scope.samples(),
+                height: OSC_HEIGHT,
+                reveal,
+            }
+            .into(),
+            VisualizerMode::Orbs => AmbientOrbs {
+                energy: self.visual_energy,
+                low: self.visual_low,
+                phase: self.visual_phase,
+                height: OSC_HEIGHT,
+                reveal,
+            }
+            .into(),
+            VisualizerMode::PixelWave => PixelWave {
+                samples: self.scope.samples(),
+                energy: self.visual_energy,
+                phase: self.visual_phase,
+                height: OSC_HEIGHT,
+                reveal,
+            }
+            .into(),
+        }
+    }
+
     fn oscilloscope(&self) -> Element<'_, Message> {
         if self.controller.reduced_motion()
             || self.controller.player_state() == PlaybackState::Stopped
@@ -23716,31 +24161,23 @@ impl FluxReady {
             iced::widget::Space::new().height(Length::Fixed(0.0)).into()
         } else {
             // Paused playback keeps the last captured window: WaveTick stops,
-            // so the visualization freezes instead of flattening.
-            match self.controller.visualizer() {
-                VisualizerMode::Wave => FlowOscilloscope {
-                    samples: self.scope.samples(),
-                    height: OSC_HEIGHT,
-                    reveal: self.visualizer_reveal(),
-                }
-                .into(),
-                VisualizerMode::Orbs => AmbientOrbs {
-                    energy: self.visual_energy,
-                    low: self.visual_low,
-                    phase: self.visual_phase,
-                    height: OSC_HEIGHT,
-                    reveal: self.visualizer_reveal(),
-                }
-                .into(),
-                VisualizerMode::PixelWave => PixelWave {
-                    samples: self.scope.samples(),
-                    energy: self.visual_energy,
-                    phase: self.visual_phase,
-                    height: OSC_HEIGHT,
-                    reveal: self.visualizer_reveal(),
-                }
-                .into(),
-            }
+            // so the visualization freezes instead of flattening. During a
+            // mode change the outgoing renderer fades out under the incoming
+            // renderer; both are bounded custom widgets on one shared surface.
+            let progress = self.visualizer_reveal().clamp(0.0, 1.0);
+            let (outgoing_opacity, incoming_opacity) = visualizer_crossfade_opacities(progress);
+            let incoming = self.visualizer_layer(self.controller.visualizer(), incoming_opacity);
+            let visual: Element<'_, Message> =
+                if let Some(outgoing) = self.previous_visualizer_mode.filter(|_| progress < 1.0) {
+                    stack![self.visualizer_layer(outgoing, outgoing_opacity), incoming].into()
+                } else {
+                    incoming
+                };
+            container(visual)
+                .width(Length::Fill)
+                .height(Length::Fixed(OSC_HEIGHT))
+                .style(osc_panel_style)
+                .into()
         }
     }
 }
@@ -25279,6 +25716,11 @@ mod tests {
             player_track_motion: MotionValue::settled(1.0),
             transport_motion: MotionValue::settled(1.0),
             visualizer_motion: MotionValue::settled(1.0),
+            lyrics_motion: MotionValue::settled(1.0),
+            settings_motion: MotionValue::settled(1.0),
+            last_settings_key: 0,
+            last_lyrics_overlay_open: false,
+            previous_visualizer_mode: None,
             import_stage_motion: MotionValue::settled(1.0),
             favorite_motion: None,
             last_navigation_key: 0,
@@ -30694,7 +31136,42 @@ mod tests {
     }
 
     #[test]
-    fn navigation_and_visualizer_changes_start_short_transitions() {
+    fn motion_transform_math_challenges_layout_and_scales_about_center() {
+        let bounds = Rectangle::new(iced::Point::new(0.0, 0.0), iced::Size::new(100.0, 50.0));
+        let transform = motion_transformation(bounds, iced::Vector::new(4.0, 6.0), 0.5);
+        let center = bounds.center() * transform;
+        assert!((center.x - 54.0).abs() < 0.001 && (center.y - 31.0).abs() < 0.001);
+        let corner = iced::Point::new(0.0, 0.0) * transform;
+        assert!((corner.x - 29.0).abs() < 0.001 && (corner.y - 18.5).abs() < 0.001);
+        let identity = motion_transformation(bounds, iced::Vector::ZERO, 1.0);
+        assert_eq!(bounds.center() * identity, bounds.center());
+
+        for index in 0..12 {
+            let settled = card_entrance(1.0, index);
+            assert!(settled.0.abs() < 0.001 && (settled.1 - 1.0).abs() < 0.001);
+            let start = card_entrance(0.0, index);
+            assert!(start.0 >= 0.0 && start.0 <= 8.0);
+            assert!(start.1 >= 0.985 && start.1 <= 1.0);
+        }
+        assert!(
+            card_entrance(0.2, 4).0 >= card_entrance(0.2, 0).0,
+            "later cards wait for their stagger"
+        );
+        for index in 0..12 {
+            assert_eq!(list_row_entrance(1.0, index), 0.0);
+            let start = list_row_entrance(0.0, index);
+            assert!((0.0..=6.0).contains(&start));
+        }
+        assert!(list_row_entrance(0.2, 4) >= list_row_entrance(0.2, 0));
+        let near_center = atmosphere_ripple(0.5, 0.5, 0.5, 0.0, 1.0);
+        assert!((0.5..=1.0).contains(&near_center));
+        assert_eq!(atmosphere_ripple(0.5, 0.0, 0.0, 0.0, 1.0), 0.0);
+        assert_eq!(visualizer_crossfade_opacities(0.25), (0.75, 0.25));
+        assert_eq!(visualizer_crossfade_opacities(2.0), (0.0, 1.0));
+    }
+
+    #[test]
+    fn navigation_and_visualizer_changes_start_short_interruptible_transitions() {
         let dir = TempDir::new("gui-motion-navigation");
         let mut gui = gui(&dir);
         gui.view = LibraryView::Dashboard;
@@ -30714,8 +31191,24 @@ mod tests {
         );
         assert!(
             gui.visualizer_motion.value(Instant::now()) < 1.0,
-            "a visualizer mode change reveals rather than hard-cutting"
+            "a visualizer mode change crossfades rather than hard-cutting"
         );
+        assert_eq!(gui.previous_visualizer_mode, Some(VisualizerMode::Wave));
+        assert!(
+            gui.settings_motion.value(Instant::now()) < 1.0,
+            "the settings surface acknowledges the preference change"
+        );
+
+        // Rapidly switch again before the first crossfade finishes; the
+        // outgoing renderer becomes the current target and the entrance
+        // retargets without panicking or exceeding its bounds.
+        send(&mut gui, Message::VisualizerChanged(VisualizerMode::Orbs));
+        assert_eq!(
+            gui.previous_visualizer_mode,
+            Some(VisualizerMode::PixelWave)
+        );
+        let mid = gui.visualizer_motion.value(Instant::now());
+        assert!((0.0..=1.0).contains(&mid));
 
         gui.controller
             .set_reduced_motion(true)
@@ -30724,6 +31217,49 @@ mod tests {
         assert_eq!(gui.page_progress(), 1.0);
         assert_eq!(gui.nav_progress(), 1.0);
         assert_eq!(gui.visualizer_reveal(), 1.0);
+        assert_eq!(gui.previous_visualizer_mode, None);
+        assert_eq!(gui.settings_progress(), 1.0);
+        gui.controller.shutdown();
+    }
+
+    #[test]
+    fn motion_settles_and_stops_the_animation_flag_and_handles_context_panels() {
+        let dir = TempDir::new("gui-motion-settle");
+        let mut gui = gui(&dir);
+        gui.view = LibraryView::Dashboard;
+        send(&mut gui, Message::SelectView(LibraryView::Tracks));
+        send(
+            &mut gui,
+            Message::VisualizerChanged(VisualizerMode::PixelWave),
+        );
+        send(&mut gui, Message::PlaylistCreateOpen);
+        assert!(gui.dialog_motion.value(Instant::now()) < 1.0);
+        gui.lyrics_overlay_open = true;
+        send(&mut gui, Message::MotionTick);
+        assert!(gui.lyrics_motion.value(Instant::now()) < 1.0);
+        assert!(gui.motion_is_animating());
+        std::thread::sleep(Duration::from_millis(380));
+        send(&mut gui, Message::MotionTick);
+        assert_eq!(gui.page_progress(), 1.0);
+        assert_eq!(gui.nav_progress(), 1.0);
+        assert_eq!(gui.dialog_progress(), 1.0);
+        assert_eq!(gui.visualizer_reveal(), 1.0);
+        assert_eq!(gui.lyrics_overlay_progress(), 1.0);
+        assert_eq!(gui.settings_progress(), 1.0);
+        assert!(gui.previous_visualizer_mode.is_none());
+        assert!(!gui.motion_is_animating());
+
+        send(&mut gui, Message::SelectView(LibraryView::Albums));
+        gui.controller
+            .set_reduced_motion(true)
+            .expect("reduced motion setting");
+        send(&mut gui, Message::MotionTick);
+        assert_eq!(gui.page_progress(), 1.0);
+        assert_eq!(gui.nav_progress(), 1.0);
+        assert_eq!(gui.dialog_progress(), 1.0);
+        assert_eq!(gui.lyrics_overlay_progress(), 1.0);
+        assert_eq!(gui.settings_progress(), 1.0);
+        assert!(!gui.motion_is_animating());
         gui.controller.shutdown();
     }
 

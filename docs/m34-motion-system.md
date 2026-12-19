@@ -3,6 +3,11 @@
 This document defines Flux's motion language and records the M34 implementation.
 It is intentionally narrower than “animate everything”: each movement belongs
 to a category, uses shared timing, and has a reduced-motion alternative.
+M35 completes several areas that were limitations in M34 (shared transform
+wrapping, staggered cards/lists, real visualizer crossfades and remaining
+dialog/contextual surfaces); see
+[`m35-motion-system.md`](m35-motion-system.md) for the follow-up architecture
+and evidence.
 
 ## References and extracted principles
 
@@ -69,7 +74,7 @@ There are no per-screen animation durations. The shared constants are
 
 - Navigation changes are detected centrally by a hashed navigation signature
   (view, setup, group, artist, album, playlist, collection, lyrics, editor).
-- The central page rises by 10 px and settles with `OutQuint` over 320 ms.
+- The central page rises by 10 px and settles with `OutCubic` over 320 ms.
 - The newly active sidebar destination fades its tint/border/text and a 2 px
   accent indicator over 190 ms.
 - Rapid navigation retargets an in-flight entrance instead of restarting from a
@@ -176,12 +181,16 @@ feedback and native Windows/macOS runtime motion remain deferred.
 
 ## Known limitations
 
-- Iced 0.14 has no generic opacity/scale transform widget; Flux animates
-  layout offsets, alpha-bearing drawing and style tokens rather than wrapping
-  every element in a transform. A shared `Fade` widget is not introduced.
-- Large spatial transitions are deliberately restrained to avoid reflow jank.
-- No stagger animation is applied per card; the global page rise gives entrance
-  continuity without creating per-card animation state.
-- Modal entrance uses a lift rather than a scale/fade because Iced does not
-  expose a stable shared-element transform pipeline.
-- Native menus/dialogs outside the Iced window are not animated.
+The transform, stagger and dialog-scale limitations below were addressed in
+M35 (see [`m35-motion-system.md`](m35-motion-system.md)); the remaining limits
+are kept here for the M34 record.
+
+- ~~Iced 0.14 has no generic opacity/scale transform widget~~ — superseded by
+  `motion_transform`, which wraps `renderer.with_transformation` with inverse
+  pointer mapping in M35. Opacity itself remains non-generic.
+- Large spatial transitions remain restrained to avoid reflow jank.
+- ~~No stagger animation is applied per card~~ — superseded by M35 bounded card
+  and list-row stagger derived from page progress without per-item state.
+- ~~Modal entrance uses a lift rather than a scale~~ — superseded by M35
+  dialog lift + scale transforms around a fixed backdrop.
+- Native menus/dialogs outside the Iced window remain unanimated.

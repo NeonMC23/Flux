@@ -4,6 +4,44 @@ All notable changes to Flux are documented here. Flux uses semantic versioning
 for release artifacts while the workspace remains at `0.1.0` until the first
 authorized release.
 
+## Unreleased — M35 motion system completion and experience refinement
+
+### Shared transforms and choreography
+
+- Added `motion_transform`, a reusable Iced widget wrapping
+  `renderer.with_transformation` with centre-based scale/translate, identity
+  fast path and inverse pointer mapping for correct hover/click hit-testing.
+- Central page rise now uses the shared transform with stable layout.
+- Cards (Home media cards, Artist/Album/Track grids, Smart Collections) and
+  list rows (Tracks and grouped Artist/Album/Folder lists) enter with a
+  bounded stagger derived from page progress, without per-item timers or
+  layout reflow.
+
+### Visualizers and Living Field
+
+- Visualizer mode changes now crossfade: the outgoing and incoming renderers
+  draw together over one shared panel surface with split opacity, retarget on
+  rapid switches and clear the outgoing renderer once settled.
+- The Living Field adds a travelling elliptical energy front that carries
+  peak highlights and warmth through the deterministic 112 × 12 grid while
+  keeping idle calm and the same Home-only 80 ms timer.
+- Reduce Motion snaps visualizer changes, clears outgoing state and removes
+  the player visualizer immediately.
+
+### Dialogs, contextual panels and navigation polish
+
+- Wrapped remaining dialogs (batch review, album transfer, deletion, Import
+  overlay, Import Artist/Album editors) in the shared lift/scale transform
+  over a fixed backdrop.
+- Import stage changes, Settings appearance updates, queue overlay, lyrics
+  overlay and anchored Track menu now use shared transforms instead of
+  layout-changing padding/offset hacks.
+- Navigation resets the top-level page scroll to the top while preserving
+  nested dialog/panel scroll state.
+- Added motion tests for transform composition, stagger bounds, crossfade
+  opacity split, interruption, settling/timer shutdown and reduced-motion
+  snapping; recorded normal/narrow-width evidence and updated motion docs.
+
 ## Unreleased — M34 motion design and animation
 
 ### Motion system

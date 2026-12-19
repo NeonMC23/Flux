@@ -117,6 +117,14 @@ smoothed Living Field energy transitions. The 16 ms motion timer only runs while
 something is animating, and Reduce Motion resolves transitions directly. See
 [`docs/m34-motion-system.md`](docs/m34-motion-system.md).
 
+M35 completes the motion layer with a reusable layout-stable
+scale/translate transform (with inverse pointer mapping), staggered card/list
+entrances, genuine two-layer visualizer crossfades, shared motion for the
+remaining dialogs and contextual panels, a travelling Living Field energy
+front, page-scroll reset on navigation and expanded interruption/reduced-motion
+tests. See [`docs/m35-motion-system.md`](docs/m35-motion-system.md) and the
+captured [`M35 motion evidence`](docs/evidence/m35/README.md).
+
 Canonical schema 2 gives every Album an explicit ordered participant set in
 addition to its physical owner. Participation is independent of Track credits;
 collaborative releases are one Album entity with one cover, order and audio set,
