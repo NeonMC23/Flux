@@ -1,4 +1,4 @@
-//! Deterministic synthetic large-library benchmark harness (M39).
+//! Deterministic synthetic large-library benchmark harness (M39/M40).
 //!
 //! This binary never reads a user library. It creates a deterministic
 //! canonical library (and optional portable store) under an explicit work
@@ -18,7 +18,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use flux_app::{
     AudioStatus, Controller, ImportAlbumTarget, ImportProgress, ImportRequest, ImportStorage,
@@ -42,6 +42,7 @@ struct Args {
     json_out: Option<PathBuf>,
     keep: bool,
     portable: bool,
+    background: bool,
 }
 
 fn parse_args() -> Args {
@@ -52,6 +53,7 @@ fn parse_args() -> Args {
         json_out: None,
         keep: false,
         portable: false,
+        background: false,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -76,9 +78,10 @@ fn parse_args() -> Args {
             }
             "--keep" => args.keep = true,
             "--portable" => args.portable = true,
+            "--background" => args.background = true,
             "--help" | "-h" => {
                 println!(
-                    "flux-bench [--tracks 10000,50000,100000] [--repeats N] [--workdir DIR] [--json-out FILE] [--keep] [--portable]"
+                    "flux-bench [--tracks 10000,50000,100000] [--repeats N] [--workdir DIR] [--json-out FILE] [--keep] [--portable] [--background]"
                 );
                 std::process::exit(0);
             }
@@ -700,6 +703,7 @@ fn run_canonical(
     shape: &DatasetShape,
     repeats: usize,
     portable: bool,
+    background: bool,
 ) -> BenchmarkReport {
     let mut operations = BTreeMap::new();
     let fixture_generation_ms = generate_canonical(root, shape);
@@ -1096,6 +1100,9 @@ fn run_canonical(
         );
     }
     drop(store);
+    if background {
+        run_background_workloads(root, &mut operations);
+    }
 
     let mut portable_meta = None;
     if portable {
@@ -1143,6 +1150,240 @@ fn process_memory_kib() -> (Option<u64>, Option<u64>) {
             .and_then(|value| value.parse::<u64>().ok())
     };
     (field("VmHWM:"), field("VmRSS:"))
+}
+
+fn run_background_workloads(root: &Path, operations: &mut BTreeMap<String, Stats>) {
+    let (engine, _control) = EngineHandle::spawn_null(48_000, 1);
+    let mut controller =
+        Controller::new_canonical(engine, AudioStatus::Ready, root).expect("background controller");
+    let tracks_before_import = controller.tracks().len();
+    let existing_id = controller.tracks()[0].0;
+    let imports_dir = root
+        .parent()
+        .expect("fixture parent")
+        .join("incoming-background");
+    let _ = fs::remove_dir_all(&imports_dir);
+    fs::create_dir_all(&imports_dir).expect("background incoming dir");
+    let import_sources = (1..=50u64)
+        .map(|index| {
+            let source = imports_dir.join(format!(
+                "Background Artist/Background Album/{index:03} - BG.wav"
+            ));
+            fs::create_dir_all(source.parent().expect("parent")).expect("source dir");
+            fs::write(&source, fixture_wav(2_000_000 + index)).expect("background source wav");
+            source
+        })
+        .collect::<Vec<_>>();
+    let progress = Arc::new(Mutex::new(ImportProgress::default()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (plan, plan_prepare_ms) = time_ms(|| {
+        let plan = flux_app::prepare_import_plan(
+            import_request(&controller, import_sources.clone()),
+            Arc::clone(&progress),
+            Arc::clone(&cancel),
+        );
+        let prepared = flux_app::prepare_import_files(
+            &plan,
+            Arc::new(Mutex::new(ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(plan.candidates.len(), 50);
+        assert!(prepared.items.iter().all(|item| item.error.is_none()));
+        (plan, prepared)
+    });
+    operations.insert(
+        "background_import_plan_and_prepare_sync".to_owned(),
+        Stats::from_samples(
+            vec![plan_prepare_ms],
+            Some(
+                "synchronous review planning and copy validation before background start"
+                    .to_owned(),
+            ),
+        ),
+    );
+    let (plan, prepared) = plan;
+    let (started, start_ms) = time_ms(|| controller.start_import_publication(&plan, &prepared));
+    let operation_id = started.expect("start background import");
+    let started_wall = Instant::now();
+    let mut poll_samples = Vec::new();
+    let mut search_samples = Vec::new();
+    let mut lookup_samples = Vec::new();
+    let mut queue_interaction_ms = None;
+    let mut next_search = Instant::now();
+    let (import_result, total_ms) = loop {
+        let (_, poll_ms) = time_ms(|| {
+            let events = controller.poll();
+            std::hint::black_box(events.len());
+        });
+        poll_samples.push(poll_ms);
+        if let Some((id, result)) = controller.take_background_import_result() {
+            assert_eq!(id, operation_id);
+            break (result, started_wall.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert!(
+            controller.is_background_operation_running(),
+            "background import ended without a result"
+        );
+        let now = Instant::now();
+        if now >= next_search {
+            let (_, search_ms) =
+                time_ms(|| std::hint::black_box(controller.search("midnight").len()));
+            search_samples.push(search_ms);
+            next_search = now + Duration::from_millis(20);
+        }
+        let (_, lookup_ms) = time_ms(|| {
+            let mut found = 0usize;
+            for offset in 0..50u64 {
+                let id = TrackId::new((offset * 13 + 1).min(tracks_before_import as u64));
+                if controller.track(id).is_some() {
+                    found += 1;
+                }
+            }
+            std::hint::black_box(found);
+        });
+        lookup_samples.push(lookup_ms);
+        if queue_interaction_ms.is_none() {
+            let (_, queue_ms) = time_ms(|| {
+                controller
+                    .enqueue_track(existing_id)
+                    .expect("queue interaction during background import");
+            });
+            queue_interaction_ms = Some(queue_ms);
+        }
+        assert!(
+            started_wall.elapsed() < Duration::from_secs(120),
+            "background import timed out"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let report = match import_result {
+        flux_app::BackgroundTaskResult::Completed(report) => report,
+        other => panic!("unexpected background import result: {other:?}"),
+    };
+    assert_eq!(report.imported, 50);
+    assert_eq!(controller.tracks().len(), tracks_before_import + 50);
+    assert_eq!(controller.current_id(), Some(existing_id));
+    operations.insert(
+        "background_import_start_block_ms".to_owned(),
+        Stats::from_samples(
+            vec![start_ms],
+            Some("synchronous start cost: preflight/preparation and worker spawn".to_owned()),
+        ),
+    );
+    operations.insert(
+        "background_import_total_ms".to_owned(),
+        Stats::from_samples(
+            vec![total_ms],
+            Some(
+                "wall time while polling and running foreground reads/queue interaction".to_owned(),
+            ),
+        ),
+    );
+    let poll_count = poll_samples.len();
+    operations.insert(
+        "background_import_poll_latency".to_owned(),
+        Stats::from_samples(poll_samples, Some(format!("{poll_count} UI poll calls"))),
+    );
+    operations.insert(
+        "background_import_search_under_load".to_owned(),
+        Stats::from_samples(search_samples, None),
+    );
+    operations.insert(
+        "background_import_lookup_50_under_load".to_owned(),
+        Stats::from_samples(lookup_samples, None),
+    );
+    operations.insert(
+        "background_import_queue_interaction".to_owned(),
+        Stats::from_samples(queue_interaction_ms.into_iter().collect(), None),
+    );
+
+    let current_generation = controller.generation();
+    let backups = controller
+        .catalogue_backup_generations()
+        .expect("background backup generations");
+    let target_generation = backups
+        .into_iter()
+        .filter(|generation| *generation < current_generation)
+        .max()
+        .expect("a retained backup older than the current generation");
+    let (started, restore_start_ms) =
+        time_ms(|| controller.start_catalogue_backup_restore(target_generation));
+    let restore_id = started.expect("start background restore");
+    let restore_wall = Instant::now();
+    let mut restore_poll_samples = Vec::new();
+    let mut restore_search_samples = Vec::new();
+    let mut restore_lookup_samples = Vec::new();
+    let mut next_restore_search = Instant::now();
+    let (restore_result, restore_total_ms) = loop {
+        let (_, poll_ms) = time_ms(|| {
+            let events = controller.poll();
+            std::hint::black_box(events.len());
+        });
+        restore_poll_samples.push(poll_ms);
+        if let Some((id, result)) = controller.take_background_restore_result() {
+            assert_eq!(id, restore_id);
+            break (result, restore_wall.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert!(
+            controller.is_background_operation_running(),
+            "background restore ended without a result"
+        );
+        let now = Instant::now();
+        if now >= next_restore_search {
+            let (_, search_ms) =
+                time_ms(|| std::hint::black_box(controller.search("midnight").len()));
+            restore_search_samples.push(search_ms);
+            next_restore_search = now + Duration::from_millis(20);
+        }
+        let (_, lookup_ms) = time_ms(|| {
+            let mut found = 0usize;
+            for offset in 0..50u64 {
+                let id = TrackId::new((offset * 13 + 1).min(tracks_before_import as u64));
+                if controller.track(id).is_some() {
+                    found += 1;
+                }
+            }
+            std::hint::black_box(found);
+        });
+        restore_lookup_samples.push(lookup_ms);
+        assert!(
+            restore_wall.elapsed() < Duration::from_secs(120),
+            "background restore timed out"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    match restore_result {
+        flux_app::BackgroundTaskResult::Completed(()) => {}
+        other => panic!("unexpected background restore result: {other:?}"),
+    }
+    assert_eq!(controller.tracks().len(), tracks_before_import);
+    operations.insert(
+        "background_restore_start_block_ms".to_owned(),
+        Stats::from_samples(
+            vec![restore_start_ms],
+            Some(format!("target backup generation {target_generation}")),
+        ),
+    );
+    operations.insert(
+        "background_restore_total_ms".to_owned(),
+        Stats::from_samples(
+            vec![restore_total_ms],
+            Some("wall time while polling and running foreground reads".to_owned()),
+        ),
+    );
+    operations.insert(
+        "background_restore_poll_latency".to_owned(),
+        Stats::from_samples(restore_poll_samples, None),
+    );
+    operations.insert(
+        "background_restore_search_under_load".to_owned(),
+        Stats::from_samples(restore_search_samples, None),
+    );
+    operations.insert(
+        "background_restore_lookup_50_under_load".to_owned(),
+        Stats::from_samples(restore_lookup_samples, None),
+    );
+    controller.shutdown();
 }
 
 fn run_portable(
@@ -1345,7 +1586,13 @@ fn main() {
     for tracks in &args.tracks {
         let shape = shape(*tracks);
         let case_root = base.join(format!("canonical-{tracks}"));
-        let report = run_canonical(&case_root, &shape, args.repeats, args.portable);
+        let report = run_canonical(
+            &case_root,
+            &shape,
+            args.repeats,
+            args.portable,
+            args.background,
+        );
         print_report(&report);
         reports.push(report);
         if !args.keep {
