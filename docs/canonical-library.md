@@ -1473,8 +1473,14 @@ collections are preserved as corruption and history writes are disabled for
 that session. Same-root library reopen loads history afresh: if the candidate
 history is malformed/unreadable, outgoing final-save is suppressed before the
 fresh protected state is installed, so an earlier writable session cannot
-overwrite it. Legacy version-1 files without the optional `kind` field remain
-readable. History survives TrackId-preserving metadata edits, moves and audio
+overwrite it. History schema 2 records the owning `library_id`; a mismatched
+identity is never attached to the active library—the file is preserved and
+writes stay disabled for the session. Unbound legacy/schema-1 data (and
+compatibility files without a binding) migrates only when its file modification
+time does not predate the current library incarnation; copied data that predates
+a recreated library is rejected and preserved instead of silently attaching IDs.
+Legacy version-1 files without the optional `kind` field remain readable.
+History survives TrackId-preserving metadata edits, moves and audio
 replacement.
 
 Advanced sorting supports catalogue order, title, artist, album, track/disc,
@@ -1668,11 +1674,19 @@ no catalogue write and removes copies created by that copy run. Cancellation
 after the final copy is also detected before catalogue application. Import does
 not extract embedded artwork or lyrics from audio tags; it discovers local
 same-stem LRC/TXT sidecars and Track/folder PNG/JPEG/WebP artwork as reviewable
-suggestions. Automatically discovered images are header/dimension-checked
+suggestions. Sidecars must be regular non-symlink files resolving inside the
+audio file's canonical directory; symlinks, broken links, non-files and paths
+resolving outside that directory are ignored with an explanatory note and never
+imported. Automatically discovered images are header/dimension-checked
 (4096 px side / 16 MP bound) before review, and picker-selected images use the
 bounded GUI decoder. Lyrics must parse as supported LRC/TXT. Artwork/lyrics
 fingerprints are captured at review and rechecked at commit, so a changed source
-rejects the batch. Managed artwork/lyrics on
+or substituted artwork rejects the batch. Both frontends consume the shared
+`import_preflight_issues` contract (source/artwork fingerprints, library
+session/root, target Album snapshot, stable Artist/participant/credit existence,
+Storage policy, update eligibility and album ambiguity); the authoritative apply
+path enforces the plan-wide/identity/decision subset again while file-state
+races are itemized per prepared candidate. Managed artwork/lyrics on
 unrelated existing tracks are untouched. Re-importing the same content is
 deduplicated by canonical fingerprint, while an explicit **Import separately**
 decision creates a new TrackId and a unique managed path.
@@ -1985,8 +1999,8 @@ than merged into one database or cross-file transaction:
 | `library.flux` manifest, `catalog.flux`, artist/album/track/playlist records, `ratings.flux` | `flux-library::canonical` | Authoritative catalogue | Canonical schema 2 JSON entity files (schema 1 read and upgraded on open) | C1 journal, generation/counter validation, backups, schema migration and startup recovery |
 | `transactions/`, `backups/`, `catalog.flux.bak` | `flux-library::canonical` | Recovery metadata / historical copy | Canonical journal schema 1–2 | Journal-owned staging, rollback/roll-forward, migration and cleanup recovery |
 | Managed audio/artwork/lyrics files | `flux-library::canonical` resources | Authoritative only through catalogue references | Media/image/LRC bytes | Staged and verified in canonical transactions; unreferenced cleanup only after commit |
-| `<library>/queue.flux` | `flux-app` policy + `flux-library::queue_store` | Independent application state | Queue schema 1 | Shared atomic writer; malformed file preserved and queue writes disabled |
-| `history.flux` | `flux-app` policy + `flux-library::playback_history` | Derived aggregate for live canonical TrackIds | History schema 1 | Shared atomic writer; malformed file preserved and history writes disabled |
+| `<library>/queue.flux` | `flux-app` policy + `flux-library::queue_store` | Independent application state | Queue schema 2 (reads 1), bound `library_id` | Shared atomic writer; malformed/mismatched file preserved and queue writes disabled; unbound legacy migration is time-bounded |
+| `history.flux` | `flux-app` policy + `flux-library::playback_history` | Derived aggregate for live canonical TrackIds | History schema 2 (reads 1), bound `library_id` | Shared atomic writer; malformed/mismatched file preserved and history writes disabled; unbound legacy migration is time-bounded |
 | `<config>/flux/settings.json` | `flux-app::settings` | Shared application preference | Settings schema 1 | Shared atomic writer; malformed, invalid-version or newer-schema files preserved and write-protected |
 | Legacy `library-index.json` | `flux-library::store` | Legacy compatibility/migration source | Index schema 1 | Shared atomic writer; caller supplies existing parent; malformed/unsupported versions fail closed |
 | Portable `.flux` catalogue/segments | `flux-library::portable` | Portable compatibility catalogue | Portable schema 3, readable from 2 | Generation-qualified no-overwrite finalize, backup ladder, recovery/write-protection |
@@ -1994,9 +2008,14 @@ than merged into one database or cross-file transaction:
 
 The Controller selects queue paths by backend: `<canonical-root>/queue.flux`,
 `<portable-root>/.flux/queue/queue.json`, or a legacy path derived from the
-locked index identity. Playback history is persisted only for canonical
+locked index identity. Canonical and portable queue files carry the owning
+library ID in schema 2; schema-1/unbound files are migrated only with the same
+time-based safeguard described for history, and a mismatched bound ID fails
+closed as protected state. Playback history is persisted only for canonical
 libraries (`<canonical-root>/history.flux`); legacy/portable sessions keep
-history in memory.
+history in memory. The legacy compatibility queue remains path-scoped because
+the legacy index has no stable library identity; no new canonical/portable
+state relies on that compatibility path.
 
 Queue and history are intentionally **not** part of the canonical catalogue
 transaction. Queue load preserves entries whose TrackId is absent from the

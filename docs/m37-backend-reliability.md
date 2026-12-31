@@ -133,9 +133,10 @@ these tests and remain manual backlog items in
 
 ## Next backend roadmap
 
-1. **Import/UI consistency:** draft artwork provenance, shared baseline and
-   preflight policy, TUI cache/event invalidation, uniform sidecar symlink
-   policy, and library identity in queue/history.
+1. **Import/UI consistency (completed in M38):** draft artwork provenance,
+   shared baseline and preflight policy, TUI cache/event invalidation, uniform
+   sidecar symlink policy, and library identity in queue/history are addressed
+   in [`m38-import-integrity.md`](m38-import-integrity.md).
 2. **Scale/performance:** benchmark large libraries, add indexes and incremental
    canonical state, and move long import/GC work off the UI thread without
    weakening transaction guarantees.

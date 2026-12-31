@@ -1,5 +1,13 @@
 # M32 — Crash-safe import draft recovery
 
+> **M38 update:** draft schema 2 adds artwork provenance, fingerprints and
+> explicit-cleared state, stores paths only for user-selected manual artwork,
+> re-discovers sidecar/embedded suggestions without floating temporary paths,
+> and prevents a replayed committed draft from duplicating a Track. See
+> [`m38-import-integrity.md`](m38-import-integrity.md). The M32 description
+> below is retained as historical implementation context; where it says
+> embedded/sidecar paths are stored, schema 2 supersedes it.
+
 This milestone continues the M31 import-reliability work. M31 kept a reviewed
 import draft alive across preflight, preparation and commit failures, but the
 draft still lived only in memory. A crash, forced shutdown or machine restart

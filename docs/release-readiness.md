@@ -316,6 +316,54 @@ Audio recovery and seeks:
   track, seek again, and shut down; confirm each command responds promptly and no
   stale seek position/events leak into the new state.
 
+### M38 import integrity manual checks
+
+These checks are not executed by the deterministic suite. See
+[`m38-import-integrity.md`](m38-import-integrity.md) for the implemented
+contracts and remaining limitations.
+
+Draft and artwork provenance:
+
+- Build a review with a sidecar cover, an explicitly selected image and an
+  embedded-art suggestion; terminate Flux and restore the draft. Confirm the
+  sidecar/embedded suggestions are re-derived, the manual image is attached only
+  when its fingerprint still matches, and changed images are reported/cleared.
+- Remove a sidecar suggestion explicitly, crash, restore, and confirm it stays
+  removed. Delete/change artwork/source between review and copy/commit and
+  confirm preflight or itemized publication failure with no partial import.
+- Commit a reviewed import, simulate a crash before draft clearing, and restore;
+  confirm already-published tracks are skipped, not duplicated. Repeat with an
+  explicit "Import separately" duplicate.
+
+Frontend consistency and caches:
+
+- Run the same reviewed plan in GUI and TUI; confirm identical preflight
+  blockers and allow/deny outcomes. Reopen a library or mutate history/import
+  while the TUI Home/Most Played/Recently Played views are cached and confirm
+  rows update without stale albums, artists, search or artwork references.
+- Confirm GUI Organize baseline rebase succeeds only for the same active library
+  and still rejects a changed target Album or unrelated library switch.
+
+Sidecars and filesystem boundaries:
+
+- Test in-tree nested sidecars, case-variant extensions, symlinked sidecars
+  (valid and broken) pointing outside the source directory, and Windows
+  junctions/reparse points. Confirm rejected sidecars are explained and external
+  content is never copied.
+- Repeat on case-insensitive macOS/Windows volumes and a path changed between
+  discovery and commit.
+
+Queue/history identity:
+
+- Save canonical/portable queue and history, change only `library_id`, reopen,
+  and confirm empty protected state with byte-identical files. Recreate a library
+  at the same root with old unbound queue/history copied from an earlier
+  incarnation (older mtime); confirm it is rejected/preserved. Confirm a normal
+  legacy upgrade with newer unbound files migrates to schema 2 on next save.
+- Verify explicit stop/queue edits after a rejected identity do not overwrite the
+  preserved file; perform partial backup restoration and confirm IDs from the
+  other library are never attached.
+
 ## Optional future enhancements
 
 - Configurable TUI keybindings.
