@@ -667,14 +667,12 @@ impl Tui {
                         .into_iter()
                         .filter_map(|id| self.controller.album(id))
                         .filter(|album| matches(&album.title))
+                        .map(|album| (album.title.to_lowercase(), album))
                         .collect::<Vec<_>>();
-                    albums.sort_by(|left, right| {
-                        left.title
-                            .to_lowercase()
-                            .cmp(&right.title.to_lowercase())
-                            .then_with(|| left.id.cmp(&right.id))
+                    albums.sort_by(|(left_key, left), (right_key, right)| {
+                        left_key.cmp(right_key).then_with(|| left.id.cmp(&right.id))
                     });
-                    rows.extend(albums.into_iter().map(|album| Row::Album(album.id)));
+                    rows.extend(albums.into_iter().map(|(_, album)| Row::Album(album.id)));
                     let mut tracks = self
                         .controller
                         .tracks()
@@ -685,21 +683,24 @@ impl Tui {
                         })
                         .map(|(id, _)| *id)
                         .filter(|id| filter_track(*id))
+                        .map(|id| {
+                            let track = self.controller.track(id);
+                            (
+                                track.map(|track| display_album(track).to_lowercase()),
+                                track.and_then(Track::track_number),
+                                id,
+                            )
+                        })
                         .collect::<Vec<_>>();
-                    tracks.sort_by(|left, right| {
-                        let left_track = self.controller.track(*left);
-                        let right_track = self.controller.track(*right);
-                        left_track
-                            .map(|track| display_album(track).to_lowercase())
-                            .cmp(&right_track.map(|track| display_album(track).to_lowercase()))
-                            .then_with(|| {
-                                left_track
-                                    .and_then(Track::track_number)
-                                    .cmp(&right_track.and_then(Track::track_number))
-                            })
-                            .then_with(|| left.cmp(right))
-                    });
-                    rows.extend(tracks.into_iter().map(Row::Track));
+                    tracks.sort_by(
+                        |(left_album, left_number, left), (right_album, right_number, right)| {
+                            left_album
+                                .cmp(right_album)
+                                .then_with(|| left_number.cmp(right_number))
+                                .then_with(|| left.cmp(right))
+                        },
+                    );
+                    rows.extend(tracks.into_iter().map(|entry| Row::Track(entry.2)));
                     rows
                 }
                 Detail::Album(album_id) => self
@@ -757,16 +758,16 @@ impl Tui {
                             matches(artist.name())
                                 || artist.aliases().iter().any(|alias| matches(alias))
                         })
+                        .map(|artist| (artist.name().to_lowercase(), artist))
                         .collect::<Vec<_>>();
-                    artists.sort_by(|left, right| {
-                        left.name()
-                            .to_lowercase()
-                            .cmp(&right.name().to_lowercase())
+                    artists.sort_by(|(left_key, left), (right_key, right)| {
+                        left_key
+                            .cmp(right_key)
                             .then_with(|| left.id().cmp(&right.id()))
                     });
                     artists
                         .into_iter()
-                        .map(|artist| Row::Artist(artist.id()))
+                        .map(|(_, artist)| Row::Artist(artist.id()))
                         .collect()
                 }
                 View::Albums => {
@@ -782,16 +783,14 @@ impl Tui {
                                 .unwrap_or_default();
                             matches(&album.title) || matches(&owner)
                         })
+                        .map(|album| (album.title.to_lowercase(), album))
                         .collect::<Vec<_>>();
-                    albums.sort_by(|left, right| {
-                        left.title
-                            .to_lowercase()
-                            .cmp(&right.title.to_lowercase())
-                            .then_with(|| left.id.cmp(&right.id))
+                    albums.sort_by(|(left_key, left), (right_key, right)| {
+                        left_key.cmp(right_key).then_with(|| left.id.cmp(&right.id))
                     });
                     albums
                         .into_iter()
-                        .map(|album| Row::Album(album.id))
+                        .map(|(_, album)| Row::Album(album.id))
                         .collect()
                 }
                 View::Playlists => {
@@ -800,16 +799,14 @@ impl Tui {
                         .playlists()
                         .into_iter()
                         .filter(|playlist| matches(&playlist.name))
+                        .map(|playlist| (playlist.name.to_lowercase(), playlist))
                         .collect::<Vec<_>>();
-                    playlists.sort_by(|left, right| {
-                        left.name
-                            .to_lowercase()
-                            .cmp(&right.name.to_lowercase())
-                            .then_with(|| left.id.cmp(&right.id))
+                    playlists.sort_by(|(left_key, left), (right_key, right)| {
+                        left_key.cmp(right_key).then_with(|| left.id.cmp(&right.id))
                     });
                     playlists
                         .into_iter()
-                        .map(|playlist| Row::Playlist(playlist.id))
+                        .map(|(_, playlist)| Row::Playlist(playlist.id))
                         .collect()
                 }
                 View::Collections => SmartCollection::ALL
@@ -827,20 +824,21 @@ impl Tui {
                         .map(|(id, _)| *id)
                         .filter(|id| self.controller.track_has_lyrics(*id))
                         .filter(|id| track_matches(*id))
-                        .collect::<Vec<_>>();
-                    ids.sort_by(|left, right| {
-                        self.controller
-                            .track(*left)
-                            .map(|track| display_title(track).to_lowercase())
-                            .cmp(
-                                &self
-                                    .controller
-                                    .track(*right)
+                        .map(|id| {
+                            (
+                                self.controller
+                                    .track(id)
                                     .map(|track| display_title(track).to_lowercase()),
+                                id,
                             )
-                            .then_with(|| left.cmp(right))
+                        })
+                        .collect::<Vec<_>>();
+                    ids.sort_by(|(left_title, left), (right_title, right)| {
+                        left_title.cmp(right_title).then_with(|| left.cmp(right))
                     });
-                    ids.into_iter().map(Row::LyricsTrack).collect()
+                    ids.into_iter()
+                        .map(|(_, id)| Row::LyricsTrack(id))
+                        .collect()
                 }
                 View::Settings => Vec::new(),
             }

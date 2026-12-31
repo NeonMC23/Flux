@@ -1731,12 +1731,6 @@ fn normalized_entity_name(value: &str) -> String {
         .to_lowercase()
 }
 
-fn same_metadata(left: &Track, right: &Track) -> bool {
-    normalized(Some(left.title())) == normalized(Some(right.title()))
-        && normalized(left.artist()) == normalized(right.artist())
-        && normalized(left.album()) == normalized(right.album())
-}
-
 fn same_core_metadata(track: &Track, existing: &ExistingTrackMatch) -> bool {
     normalized(Some(track.title())) == normalized(Some(&existing.title))
         && normalized(track.artist()) == normalized(existing.artist_name.as_deref())
@@ -2399,15 +2393,77 @@ fn make_candidate(
     candidate
 }
 
+struct ExistingTrackFacts {
+    file_size: Option<u64>,
+    duration: Option<std::time::Duration>,
+}
+
+struct ExistingTrackIndex {
+    facts: Vec<ExistingTrackFacts>,
+    by_size: HashMap<Option<u64>, Vec<usize>>,
+    by_metadata: HashMap<(String, String, String), TrackId>,
+    by_title: HashMap<String, Vec<usize>>,
+}
+
+impl ExistingTrackIndex {
+    fn build(existing: &[(TrackId, Track)]) -> Self {
+        let mut facts = Vec::with_capacity(existing.len());
+        let mut by_size: HashMap<Option<u64>, Vec<usize>> = HashMap::new();
+        let mut by_metadata: HashMap<(String, String, String), TrackId> = HashMap::new();
+        let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, (id, track)) in existing.iter().enumerate() {
+            let file_size = file_size(track.source().path());
+            let normalized_title = normalized(Some(track.title()));
+            let normalized_artist = normalized(track.artist());
+            let normalized_album = normalized(track.album());
+            by_size.entry(file_size).or_default().push(index);
+            by_title
+                .entry(normalized_title.clone())
+                .or_default()
+                .push(index);
+            by_metadata
+                .entry((
+                    normalized_title.clone(),
+                    normalized_artist.clone(),
+                    normalized_album.clone(),
+                ))
+                .or_insert(*id);
+            facts.push(ExistingTrackFacts {
+                file_size,
+                duration: track.duration(),
+            });
+        }
+        Self {
+            facts,
+            by_size,
+            by_metadata,
+            by_title,
+        }
+    }
+}
+
+struct DuplicateContext<'a> {
+    existing: &'a [(TrackId, Track)],
+    index: &'a ExistingTrackIndex,
+    path_map: &'a HashMap<PathBuf, TrackId>,
+    hash_cache: &'a mut HashMap<TrackId, Option<flux_library::canonical::ContentFingerprint>>,
+    candidate_hashes: &'a mut HashMap<flux_library::canonical::ContentFingerprint, PathBuf>,
+    cancel: &'a AtomicBool,
+}
+
 fn duplicate_status(
     path: &Path,
     track: &Track,
-    existing: &[(TrackId, Track)],
-    path_map: &HashMap<PathBuf, TrackId>,
-    hash_cache: &mut HashMap<TrackId, Option<flux_library::canonical::ContentFingerprint>>,
-    candidate_hashes: &mut HashMap<flux_library::canonical::ContentFingerprint, PathBuf>,
-    cancel: &AtomicBool,
+    context: DuplicateContext<'_>,
 ) -> Option<CandidateStatus> {
+    let DuplicateContext {
+        existing,
+        index,
+        path_map,
+        hash_cache,
+        candidate_hashes,
+        cancel,
+    } = context;
     if let Some(id) = path_map.get(path) {
         return Some(CandidateStatus::ExistingPath(*id));
     }
@@ -2426,15 +2482,26 @@ fn duplicate_status(
         });
     }
 
+    let incoming_title = normalized(Some(track.title()));
+    let incoming_artist = normalized(track.artist());
+    let incoming_album = normalized(track.album());
     let mut exact_matches = Vec::new();
-    for (id, existing_track) in existing {
-        // Different byte lengths can never share a complete-file fingerprint.
-        // Avoid reading unrelated library audio just to prove that.
-        if incoming_size > 0
-            && file_size(existing_track.source().path()).is_some_and(|size| size != incoming_size)
-        {
-            continue;
-        }
+    // Different byte lengths can never share a complete-file fingerprint.
+    // The precomputed size index avoids statting/reading every existing file
+    // once per candidate.
+    let all_positions: Vec<usize>;
+    let candidates: &[usize] = if incoming_size > 0 {
+        index
+            .by_size
+            .get(&Some(incoming_size))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    } else {
+        all_positions = (0..index.facts.len()).collect();
+        &all_positions
+    };
+    for &position in candidates {
+        let (id, existing_track) = &existing[position];
         let cached = hash_cache.entry(*id).or_insert_with(|| {
             flux_library::canonical::ContentFingerprint::of_file_cancellable(
                 existing_track.source().path(),
@@ -2461,27 +2528,32 @@ fn duplicate_status(
         ids => return Some(CandidateStatus::AmbiguousAudio(ids.to_vec())),
     }
 
-    if let Some((id, _)) = existing
-        .iter()
-        .find(|(_, existing_track)| same_metadata(track, existing_track))
+    if let Some(id) =
+        index
+            .by_metadata
+            .get(&(incoming_title.clone(), incoming_artist, incoming_album))
     {
         return Some(CandidateStatus::SimilarMetadata(*id));
     }
 
     let incoming_duration = track.duration();
-    let probable = existing
+    let title_matches = index
+        .by_title
+        .get(&incoming_title)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let probable = title_matches
         .iter()
-        .filter(|(_, existing_track)| {
-            let durations_agree = match (incoming_duration, existing_track.duration()) {
+        .copied()
+        .filter(|position| {
+            let existing_facts = &index.facts[*position];
+            let durations_agree = match (incoming_duration, existing_facts.duration) {
                 (Some(incoming), Some(existing)) => incoming == existing,
                 _ => true,
             };
-            file_size(existing_track.source().path()) == Some(incoming_size)
-                && incoming_size > 0
-                && durations_agree
-                && normalized(Some(track.title())) == normalized(Some(existing_track.title()))
+            existing_facts.file_size == Some(incoming_size) && incoming_size > 0 && durations_agree
         })
-        .map(|(id, _)| *id)
+        .map(|position| existing[position].0)
         .collect::<Vec<_>>();
     match probable.as_slice() {
         [id] => return Some(CandidateStatus::ProbableAudio(*id)),
@@ -2489,10 +2561,10 @@ fn duplicate_status(
         ids => return Some(CandidateStatus::AmbiguousAudio(ids.to_vec())),
     }
 
-    if let Some((id, _)) = existing.iter().find(|(_, existing_track)| {
-        normalized(Some(track.title())) == normalized(Some(existing_track.title()))
-    }) {
-        return Some(CandidateStatus::SameTitleDifferentAudio(*id));
+    if let Some(position) = title_matches.first() {
+        return Some(CandidateStatus::SameTitleDifferentAudio(
+            existing[*position].0,
+        ));
     }
     Some(CandidateStatus::New)
 }
@@ -2586,6 +2658,7 @@ pub fn prepare_import_plan(
         "Checking duplicates and conflicts…",
     );
     let path_map = existing_path_map(&existing_tracks);
+    let existing_index = ExistingTrackIndex::build(&existing_tracks);
     let mut hash_cache: HashMap<TrackId, Option<flux_library::canonical::ContentFingerprint>> =
         HashMap::new();
     let mut candidate_hashes: HashMap<flux_library::canonical::ContentFingerprint, PathBuf> =
@@ -2604,11 +2677,14 @@ pub fn prepare_import_plan(
         let Some(status) = duplicate_status(
             &path,
             &track,
-            &existing_tracks,
-            &path_map,
-            &mut hash_cache,
-            &mut candidate_hashes,
-            &cancel,
+            DuplicateContext {
+                existing: &existing_tracks,
+                index: &existing_index,
+                path_map: &path_map,
+                hash_cache: &mut hash_cache,
+                candidate_hashes: &mut candidate_hashes,
+                cancel: &cancel,
+            },
         ) else {
             plan.cancelled = true;
             break;

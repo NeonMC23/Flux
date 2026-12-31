@@ -64,7 +64,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use flux_audio::Player;
@@ -1771,11 +1771,34 @@ impl ArtworkOrigin {
 
 /// The Flux application controller. See the crate-level docs for the
 /// state-ownership contract.
+#[derive(Debug, Clone)]
+struct TrackSearchKey {
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+}
+
+impl TrackSearchKey {
+    fn from_track(track: &Track) -> Self {
+        Self {
+            title: track.title().to_lowercase(),
+            artist: track.artist().map(str::to_lowercase),
+            album: track.album().map(str::to_lowercase),
+        }
+    }
+}
+
 pub struct Controller {
     /// The library, except while a scan thread owns it (`None` then).
     library: Option<Library>,
     /// Display/lookup snapshot of the library, refreshed on change.
     tracks: Vec<(TrackId, Track)>,
+    /// Derived index into `tracks` by stable identity, rebuilt with the
+    /// snapshot so lookups stay O(1) at large library sizes.
+    track_positions: HashMap<TrackId, usize>,
+    /// Lowercased search fields aligned with `tracks`; invalidated with the
+    /// snapshot so repeated searches avoid re-lowercasing every track.
+    track_search_keys: Vec<TrackSearchKey>,
     /// Monotonic snapshot revision for legacy/portable modes where the
     /// canonical catalogue generation is unavailable.
     library_revision: u64,
@@ -2271,8 +2294,20 @@ impl Controller {
         } = seed;
         let mut player = Player::new();
         *player.queue_mut() = queue;
+        let tracks = snapshot(&library);
+        let track_positions = tracks
+            .iter()
+            .enumerate()
+            .map(|(index, (id, _))| (*id, index))
+            .collect();
+        let track_search_keys = tracks
+            .iter()
+            .map(|(_, track)| TrackSearchKey::from_track(track))
+            .collect();
         let mut controller = Self {
-            tracks: snapshot(&library),
+            tracks,
+            track_positions,
+            track_search_keys,
             library_revision: 1,
             library: Some(library),
             player,
@@ -2350,10 +2385,23 @@ impl Controller {
     /// Looks up one track by ID.
     #[must_use]
     pub fn track(&self, id: TrackId) -> Option<&Track> {
-        self.tracks
+        let index = *self.track_positions.get(&id)?;
+        self.tracks.get(index).map(|(_, track)| track)
+    }
+
+    /// Installs a new display snapshot and rebuilds its derived lookup/search
+    /// indexes together so no caller can observe a half-updated view.
+    fn install_tracks_snapshot(&mut self, tracks: Vec<(TrackId, Track)>) {
+        self.track_positions = tracks
             .iter()
-            .find(|(t, _)| *t == id)
-            .map(|(_, track)| track)
+            .enumerate()
+            .map(|(index, (id, _))| (*id, index))
+            .collect();
+        self.track_search_keys = tracks
+            .iter()
+            .map(|(_, track)| TrackSearchKey::from_track(track))
+            .collect();
+        self.tracks = tracks;
     }
 
     /// Tracks matching a case-insensitive substring search over title,
@@ -2364,17 +2412,20 @@ impl Controller {
         let needle = query.trim().to_lowercase();
         self.tracks
             .iter()
-            .filter(|(_, track)| {
+            .zip(&self.track_search_keys)
+            .filter(|(_, key)| {
                 needle.is_empty()
-                    || track.title().to_lowercase().contains(&needle)
-                    || track
-                        .artist()
-                        .is_some_and(|a| a.to_lowercase().contains(&needle))
-                    || track
-                        .album()
-                        .is_some_and(|a| a.to_lowercase().contains(&needle))
+                    || key.title.contains(&needle)
+                    || key
+                        .artist
+                        .as_deref()
+                        .is_some_and(|artist| artist.contains(&needle))
+                    || key
+                        .album
+                        .as_deref()
+                        .is_some_and(|album| album.contains(&needle))
             })
-            .map(|(id, track)| (*id, track))
+            .map(|((id, track), _)| (*id, track))
             .collect()
     }
 
@@ -2469,10 +2520,16 @@ impl Controller {
     /// One canonical album snapshot.
     #[must_use]
     pub fn album(&self, id: AlbumId) -> Option<CanonicalAlbum> {
+        self.album_ref(id).cloned()
+    }
+
+    /// Borrowed canonical album snapshot, avoiding a full album clone for
+    /// read-only hot paths such as row filtering and derived summaries.
+    #[must_use]
+    pub fn album_ref(&self, id: AlbumId) -> Option<&flux_library::canonical::CanonicalAlbum> {
         self.canonical_store
             .as_ref()
             .and_then(|store| store.album(id))
-            .cloned()
     }
 
     /// Albums physically owned by an artist.
@@ -3128,7 +3185,7 @@ impl Controller {
                     self.track_artwork_path(*id).is_none()
                         && self
                             .track_album_id(*id)
-                            .and_then(|album| self.album(album))
+                            .and_then(|album| self.album_ref(album))
                             .is_none_or(|album| album.cover.is_none())
                 })
                 .map(|(id, _)| *id)
@@ -5025,7 +5082,7 @@ impl Controller {
         self.engine_loaded_session = None;
         self.stream_info = None;
 
-        self.tracks = snapshot(&library);
+        self.install_tracks_snapshot(snapshot(&library));
         self.library_revision = self.library_revision.wrapping_add(1);
         self.library = Some(library);
         self.storage = storage;
@@ -6661,7 +6718,7 @@ impl Controller {
     /// queue entries keep referring to the same tracks; newly discovered
     /// tracks are appended only while the queue is still auto-derived.
     fn install_library_snapshot(&mut self, library: Library) {
-        self.tracks = snapshot(&library);
+        self.install_tracks_snapshot(snapshot(&library));
         self.library_revision = self.library_revision.wrapping_add(1);
         self.library = Some(library);
     }
@@ -6980,7 +7037,7 @@ impl Controller {
         };
         let library = store.runtime_library();
         let cleanup_warning = store.take_cleanup_warning();
-        self.tracks = snapshot(&library);
+        self.install_tracks_snapshot(snapshot(&library));
         self.library_revision = self.library_revision.wrapping_add(1);
         self.library = Some(library);
         if let Some(message) = cleanup_warning {
@@ -9006,7 +9063,7 @@ impl Controller {
         };
         match restored {
             Some(library) => {
-                self.tracks = snapshot(&library);
+                self.install_tracks_snapshot(snapshot(&library));
                 self.library_revision = self.library_revision.wrapping_add(1);
                 self.library = Some(library);
                 self.sync_default_queue();
@@ -9014,7 +9071,7 @@ impl Controller {
             }
             None => {
                 self.library = Some(Library::new());
-                self.tracks.clear();
+                self.install_tracks_snapshot(Vec::new());
                 self.library_revision = self.library_revision.wrapping_add(1);
                 false
             }
@@ -15945,6 +16002,51 @@ mod tests {
             malformed,
             "reopen, explicit save, or shutdown overwrote malformed history"
         );
+    }
+
+    #[test]
+    fn controller_track_and_search_indexes_follow_import_and_metadata_edits() {
+        let dir = TempDir::new("controller-track-search-index");
+        let (root, source) = canonical_track_fixture(&dir);
+        let (mut controller, _control) = boot_canonical_at(&root);
+        controller
+            .import_files(std::slice::from_ref(&source), false)
+            .expect("import");
+        let id = controller.tracks()[0].0;
+        assert!(controller.track(id).is_some());
+        assert_eq!(controller.search("song").len(), 1);
+        assert_eq!(controller.search("artist").len(), 1);
+        assert_eq!(controller.search("album").len(), 1);
+        assert!(controller.search("no-such-term").is_empty());
+
+        controller
+            .edit_track_metadata(
+                id,
+                TrackMetadataEdit {
+                    title: Some("Renamed Ballad".to_owned()),
+                    album: Some("Revised Album".to_owned()),
+                    ..TrackMetadataEdit::default()
+                },
+            )
+            .expect("metadata edit");
+        assert_eq!(
+            controller.track(id).map(|track| track.title()),
+            Some("Renamed Ballad")
+        );
+        assert!(controller.search("song").is_empty());
+        assert_eq!(controller.search("ballad").len(), 1);
+        assert_eq!(controller.search("revised").len(), 1);
+        assert_eq!(controller.search("album").len(), 1);
+        assert_eq!(controller.search("artist").len(), 1);
+
+        let album_id = controller.track_album_id(id).expect("album id");
+        let album_view = controller.album_ref(album_id).expect("album reference");
+        assert_eq!(album_view.title, "Revised Album");
+        assert_eq!(
+            controller.album(album_id).map(|album| album.title),
+            Some("Revised Album".to_owned())
+        );
+        controller.shutdown();
     }
 
     #[test]

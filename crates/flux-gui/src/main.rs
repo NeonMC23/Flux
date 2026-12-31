@@ -2081,6 +2081,39 @@ fn display_album(track: &Track) -> String {
     nonempty(track.album()).unwrap_or_else(|| "Standalone tracks".to_owned())
 }
 
+struct TrackSortFields {
+    title: String,
+    artist: String,
+    album: String,
+    disc_number: Option<u32>,
+    track_number: Option<u32>,
+    favorite: bool,
+    rating: Option<u8>,
+    play_count: u64,
+    last_played: Option<u64>,
+    created: Option<u64>,
+    duration: Option<std::time::Duration>,
+}
+
+impl TrackSortFields {
+    fn new(controller: &Controller, id: TrackId, track: &Track) -> Self {
+        let rating = controller.rating(id);
+        Self {
+            title: track.title().to_lowercase(),
+            artist: display_artist(track).to_lowercase(),
+            album: display_album(track).to_lowercase(),
+            disc_number: track.disc_number(),
+            track_number: track.track_number(),
+            favorite: rating.is_some_and(|value| value.favorite),
+            rating: rating.and_then(|value| value.rating),
+            play_count: controller.track_play_count(id),
+            last_played: controller.track_last_played_unix_ms(id),
+            created: controller.track_created_unix_ms(id),
+            duration: track.duration(),
+        }
+    }
+}
+
 type HistoryEntityTotals = (Vec<(String, u64)>, Vec<(String, u64)>);
 
 /// Aggregates meaningful plays by stable artist/album identity for the compact
@@ -18260,17 +18293,16 @@ impl FluxReady {
             let album = self
                 .controller
                 .track_album_id(*id)
-                .and_then(|album_id| self.controller.album(album_id));
-            if !self.filter_release.matches(
-                album
-                    .as_ref()
-                    .map_or(ReleaseType::Other, |a| a.release_type),
-            ) {
+                .and_then(|album_id| self.controller.album_ref(album_id));
+            if !self
+                .filter_release
+                .matches(album.map_or(ReleaseType::Other, |a| a.release_type))
+            {
                 return false;
             }
             self.filter_artwork == TriFilter::Any
                 || (self.filter_artwork == TriFilter::With)
-                    == album.as_ref().is_some_and(|album| album.cover.is_some())
+                    == album.is_some_and(|album| album.cover.is_some())
         });
         if let Some(minimum) = self.filter_rating.minimum() {
             rows.retain(|(id, _)| {
@@ -18282,62 +18314,42 @@ impl FluxReady {
         }
 
         if album_mode.is_none() && self.sort_tracks != TrackSort::Default {
-            rows.sort_by(|(left_id, left), (right_id, right)| {
+            // Precompute sort keys once per rebuild. Calling to_lowercase() or
+            // Controller lookups inside the comparator made a 100k-row sort do
+            // millions of allocations and lookups.
+            let mut keyed = rows
+                .into_iter()
+                .map(|(id, track)| {
+                    (
+                        (id, track),
+                        TrackSortFields::new(&self.controller, id, track),
+                    )
+                })
+                .collect::<Vec<_>>();
+            keyed.sort_by(|((left_id, _), left), ((right_id, _), right)| {
                 let mut ordering = match self.sort_tracks {
                     TrackSort::Default => std::cmp::Ordering::Equal,
-                    TrackSort::Title => left
-                        .title()
-                        .to_lowercase()
-                        .cmp(&right.title().to_lowercase()),
-                    TrackSort::Artist => display_artist(left)
-                        .to_lowercase()
-                        .cmp(&display_artist(right).to_lowercase()),
-                    TrackSort::Album => display_album(left)
-                        .to_lowercase()
-                        .cmp(&display_album(right).to_lowercase()),
-                    TrackSort::TrackNumber => (left.disc_number(), left.track_number())
-                        .cmp(&(right.disc_number(), right.track_number())),
-                    TrackSort::Favorites => {
-                        let left_rating = self.controller.rating(*left_id);
-                        let right_rating = self.controller.rating(*right_id);
-                        right_rating
-                            .is_some_and(|rating| rating.favorite)
-                            .cmp(&left_rating.is_some_and(|rating| rating.favorite))
-                            .then_with(|| {
-                                right_rating
-                                    .and_then(|rating| rating.rating)
-                                    .cmp(&left_rating.and_then(|rating| rating.rating))
-                            })
-                    }
-                    TrackSort::Rating => self
-                        .controller
-                        .rating(*left_id)
-                        .and_then(|rating| rating.rating)
-                        .cmp(
-                            &self
-                                .controller
-                                .rating(*right_id)
-                                .and_then(|rating| rating.rating),
-                        ),
-                    TrackSort::PlayCount => self
-                        .controller
-                        .track_play_count(*left_id)
-                        .cmp(&self.controller.track_play_count(*right_id)),
-                    TrackSort::LastPlayed => self
-                        .controller
-                        .track_last_played_unix_ms(*left_id)
-                        .cmp(&self.controller.track_last_played_unix_ms(*right_id)),
-                    TrackSort::DateAdded => self
-                        .controller
-                        .track_created_unix_ms(*left_id)
-                        .cmp(&self.controller.track_created_unix_ms(*right_id)),
-                    TrackSort::Duration => left.duration().cmp(&right.duration()),
+                    TrackSort::Title => left.title.cmp(&right.title),
+                    TrackSort::Artist => left.artist.cmp(&right.artist),
+                    TrackSort::Album => left.album.cmp(&right.album),
+                    TrackSort::TrackNumber => (left.disc_number, left.track_number)
+                        .cmp(&(right.disc_number, right.track_number)),
+                    TrackSort::Favorites => right
+                        .favorite
+                        .cmp(&left.favorite)
+                        .then_with(|| right.rating.cmp(&left.rating)),
+                    TrackSort::Rating => left.rating.cmp(&right.rating),
+                    TrackSort::PlayCount => left.play_count.cmp(&right.play_count),
+                    TrackSort::LastPlayed => left.last_played.cmp(&right.last_played),
+                    TrackSort::DateAdded => left.created.cmp(&right.created),
+                    TrackSort::Duration => left.duration.cmp(&right.duration),
                 };
                 if self.sort_descending {
                     ordering = ordering.reverse();
                 }
                 ordering.then_with(|| left_id.cmp(right_id))
             });
+            rows = keyed.into_iter().map(|(row, _)| row).collect();
         }
         let ids = Rc::new(rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>());
         *self.track_rows_cache.borrow_mut() = Some(TrackRowsCache {
