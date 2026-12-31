@@ -227,8 +227,12 @@ pub fn open_decoder(path: &Path) -> Result<Box<dyn Decoder>, DecodeError> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     match extension.as_str() {
-        "wav" => Ok(Box::new(WavDecoder::open(path)?)),
-        "flac" => Ok(Box::new(FlacDecoder::open(path)?)),
+        "wav" => Ok(Box::new(catch_codec_panics(path, "WAV", || {
+            WavDecoder::open(path)
+        })?)),
+        "flac" => Ok(Box::new(catch_codec_panics(path, "FLAC", || {
+            FlacDecoder::open(path)
+        })?)),
         "mp3" => Ok(Box::new(Mp3Decoder::open(path)?)),
         "aac" => Ok(Box::new(AdtsAacDecoder::open(path)?)),
         "ogg" | "oga" | "opus" => open_ogg(path),
@@ -257,14 +261,19 @@ impl WavDecoder {
     fn open(path: &Path) -> Result<Self, DecodeError> {
         let reader = hound::WavReader::open(path).map_err(|e| map_hound_error(e, path))?;
         let spec = reader.spec();
-        if spec.channels == 0 || spec.sample_rate == 0 {
-            return Err(DecodeError::Malformed {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "invalid WAV spec ({} channel(s), {} Hz)",
-                    spec.channels, spec.sample_rate
+        check_params(path, "WAV", spec.sample_rate, spec.channels)?;
+        let supported = match spec.sample_format {
+            hound::SampleFormat::Int => matches!(spec.bits_per_sample, 8 | 16 | 24 | 32),
+            hound::SampleFormat::Float => spec.bits_per_sample == 32,
+        };
+        if !supported {
+            return Err(malformed(
+                path,
+                format!(
+                    "unsupported WAV sample format ({:?}, {}-bit)",
+                    spec.sample_format, spec.bits_per_sample
                 ),
-            });
+            ));
         }
         let frames = u64::from(reader.duration());
         let info = StreamInfo {
@@ -343,19 +352,20 @@ impl FlacDecoder {
     fn open(path: &Path) -> Result<Self, DecodeError> {
         let reader = claxon::FlacReader::open(path).map_err(|e| map_claxon_error(e, path))?;
         let stream = reader.streaminfo();
-        if stream.channels == 0 || stream.sample_rate == 0 || stream.bits_per_sample == 0 {
-            return Err(DecodeError::Malformed {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "invalid FLAC streaminfo ({} channel(s), {} Hz, {} bits)",
-                    stream.channels, stream.sample_rate, stream.bits_per_sample
-                ),
-            });
-        }
         let channels = u16::try_from(stream.channels).map_err(|_| DecodeError::Malformed {
             path: path.to_path_buf(),
             reason: format!("implausible FLAC channel count {}", stream.channels),
         })?;
+        check_params(path, "FLAC", stream.sample_rate, channels)?;
+        if !(4..=32).contains(&stream.bits_per_sample) {
+            return Err(malformed(
+                path,
+                format!(
+                    "unsupported FLAC bit depth {} (expected 4 to 32 bits)",
+                    stream.bits_per_sample
+                ),
+            ));
+        }
         let info = StreamInfo {
             sample_rate: stream.sample_rate,
             channels,
@@ -1380,7 +1390,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    use super::{DecodeError, is_playable, open_decoder};
+    use super::{DecodeError, catch_codec_panics, is_playable, open_decoder};
 
     /// Committed fixtures; see `tests/fixtures/README.md` for how each
     /// was produced. All are short synthetic tones/silence generated
@@ -1509,13 +1519,22 @@ mod tests {
     /// comment, no audio frames (the same fixture shape the M2 scanner
     /// tests use). Claxon must report the stream params and then EOF.
     fn minimal_flac() -> Vec<u8> {
+        minimal_flac_with(44_100, 2, 16)
+    }
+
+    fn minimal_flac_with(sample_rate: u32, channels: u32, bits_per_sample: u32) -> Vec<u8> {
+        assert!((1..=8).contains(&channels));
+        assert!((1..=32).contains(&bits_per_sample));
         let mut out = b"fLaC".to_vec();
         let mut streaminfo = Vec::new();
         streaminfo.extend(4096u16.to_be_bytes());
         streaminfo.extend(4096u16.to_be_bytes());
         streaminfo.extend([0, 0, 0]);
         streaminfo.extend([0, 0, 0]);
-        let packed: u64 = (44_100u64 << 44) | (1u64 << 41) | (15u64 << 36) | 132_300u64;
+        let packed: u64 = (u64::from(sample_rate) << 44)
+            | (u64::from(channels - 1) << 41)
+            | (u64::from(bits_per_sample - 1) << 36)
+            | 132_300u64;
         streaminfo.extend(packed.to_be_bytes());
         streaminfo.extend([0u8; 16]);
         out.push(0x00);
@@ -1528,6 +1547,32 @@ mod tests {
         let len = comment.len() as u32;
         out.extend([(len >> 16) as u8, (len >> 8) as u8, len as u8]);
         out.extend(comment);
+        out
+    }
+
+    fn minimal_wav_header(
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        block_align: u16,
+    ) -> Vec<u8> {
+        let byte_rate = sample_rate
+            .checked_mul(u32::from(block_align))
+            .expect("test WAV byte rate");
+        let mut out = Vec::new();
+        out.extend(b"RIFF");
+        out.extend(36u32.to_le_bytes());
+        out.extend(b"WAVE");
+        out.extend(b"fmt ");
+        out.extend(16u32.to_le_bytes());
+        out.extend(1u16.to_le_bytes()); // PCM
+        out.extend(channels.to_le_bytes());
+        out.extend(sample_rate.to_le_bytes());
+        out.extend(byte_rate.to_le_bytes());
+        out.extend(block_align.to_le_bytes());
+        out.extend(bits_per_sample.to_le_bytes());
+        out.extend(b"data");
+        out.extend(0u32.to_le_bytes());
         out
     }
 
@@ -1544,6 +1589,51 @@ mod tests {
             chunk.is_empty(),
             "no audio frames in fixture -> immediate EOF"
         );
+    }
+
+    #[test]
+    fn wav_rejects_unsafe_stream_parameters_without_panicking() {
+        let dir = TempDir::new("wav-invalid-params");
+        for (name, rate, channels, bits, align) in [
+            ("low-rate.wav", 500, 1, 16, 2),
+            ("too-many-channels.wav", 48_000, 9, 16, 18),
+            ("unsupported-depth.wav", 48_000, 1, 64, 8),
+            ("huge-depth.wav", 48_000, 1, 32_768, 4_096),
+        ] {
+            let bytes = minimal_wav_header(rate, channels, bits, align);
+            let path = dir.write(name, &bytes);
+            match open_decoder(&path) {
+                Err(DecodeError::Malformed { .. }) => {}
+                Err(other) => panic!("{name}: expected Malformed, got {other:?}"),
+                Ok(_) => panic!("{name}: invalid WAV parameters must not open"),
+            }
+        }
+    }
+
+    #[test]
+    fn flac_rejects_unsafe_stream_parameters_without_panicking() {
+        let dir = TempDir::new("flac-invalid-params");
+        for (name, rate, bits) in [
+            ("low-rate.flac", 500, 16),
+            ("shallow-depth.flac", 44_100, 1),
+        ] {
+            let bytes = minimal_flac_with(rate, 2, bits);
+            let path = dir.write(name, &bytes);
+            match open_decoder(&path) {
+                Err(DecodeError::Malformed { .. }) => {}
+                Err(other) => panic!("{name}: expected Malformed, got {other:?}"),
+                Ok(_) => panic!("{name}: invalid FLAC parameters must not open"),
+            }
+        }
+    }
+
+    #[test]
+    fn decoder_open_panics_are_contained_as_malformed() {
+        let result: Result<(), DecodeError> =
+            catch_codec_panics(std::path::Path::new("panic.wav"), "WAV", || {
+                panic!("synthetic decoder panic")
+            });
+        assert!(matches!(result, Err(DecodeError::Malformed { .. })));
     }
 
     #[test]
@@ -1958,6 +2048,27 @@ mod tests {
         for ext in ["wav", "flac"] {
             let path = dir.write(&format!("garbage.{ext}"), &garbage);
             drain_expect_clean_termination(&path);
+        }
+        // Mutate valid WAV/FLAC headers too, so malformed parameter fields
+        // reach the backend's own validation rather than only its parser.
+        for (ext, bytes) in [
+            ("wav", minimal_wav_header(44_100, 2, 16, 4)),
+            ("flac", minimal_flac()),
+        ] {
+            for (label, variant) in [
+                ("truncated", bytes[..bytes.len() / 2].to_vec()),
+                ("mutated", {
+                    let mut m = bytes.clone();
+                    for i in 0..64 {
+                        let idx = (i * 7) % m.len();
+                        m[idx] ^= 0xA5;
+                    }
+                    m
+                }),
+            ] {
+                let path = dir.write(&format!("{label}-header.{ext}"), &variant);
+                drain_expect_clean_termination(&path);
+            }
         }
     }
 
