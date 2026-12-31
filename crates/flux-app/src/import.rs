@@ -413,6 +413,8 @@ pub struct ImportCandidate {
     source_fingerprint: Option<flux_library::canonical::ContentFingerprint>,
     artwork: Option<flux_library::canonical::CanonicalImportAsset>,
     album_artwork: Option<flux_library::canonical::CanonicalImportAsset>,
+    artwork_cleared: bool,
+    album_artwork_cleared: bool,
     /// Additional existing Artists to associate with the destination Album.
     album_participants: Vec<ArtistId>,
     lyrics: Option<String>,
@@ -798,6 +800,30 @@ impl ImportCandidate {
             .map(|asset| asset.source.as_path())
     }
 
+    /// Fingerprint captured when Track artwork was attached.
+    #[must_use]
+    pub fn artwork_fingerprint(&self) -> Option<flux_library::canonical::ContentFingerprint> {
+        self.artwork.as_ref().map(|asset| asset.fingerprint)
+    }
+
+    /// Fingerprint captured when Album artwork was attached.
+    #[must_use]
+    pub fn album_artwork_fingerprint(&self) -> Option<flux_library::canonical::ContentFingerprint> {
+        self.album_artwork.as_ref().map(|asset| asset.fingerprint)
+    }
+
+    /// Whether the user explicitly removed Track artwork during review.
+    #[must_use]
+    pub fn artwork_cleared(&self) -> bool {
+        self.artwork_cleared
+    }
+
+    /// Whether the user explicitly removed Album artwork during review.
+    #[must_use]
+    pub fn album_artwork_cleared(&self) -> bool {
+        self.album_artwork_cleared
+    }
+
     /// Optional managed lyrics text attached during review.
     #[must_use]
     pub fn lyrics_text(&self) -> Option<&str> {
@@ -821,6 +847,7 @@ impl ImportCandidate {
             fingerprint,
         });
         self.provenance.artwork = Some(metadata_source);
+        self.artwork_cleared = false;
         Ok(())
     }
 
@@ -828,6 +855,7 @@ impl ImportCandidate {
     pub fn clear_artwork(&mut self) {
         self.artwork = None;
         self.provenance.artwork = None;
+        self.artwork_cleared = true;
     }
 
     /// Attaches or replaces Album artwork, capturing its fingerprint.
@@ -847,6 +875,7 @@ impl ImportCandidate {
             fingerprint,
         });
         self.provenance.album_artwork = Some(metadata_source);
+        self.album_artwork_cleared = false;
         Ok(())
     }
 
@@ -854,6 +883,7 @@ impl ImportCandidate {
     pub fn clear_album_artwork(&mut self) {
         self.album_artwork = None;
         self.provenance.album_artwork = None;
+        self.album_artwork_cleared = true;
     }
 
     /// Sets or clears managed lyrics text for the imported track.
@@ -1799,6 +1829,23 @@ pub(crate) struct SidecarDiscovery {
     pub(crate) notes: Vec<String>,
 }
 
+fn sidecar_entry_is_safe(path: &Path, canonical_parent: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("could not inspect sidecar: {error}"))?;
+    if metadata.file_type().is_symlink() {
+        return Err("symbolic links are never followed".to_owned());
+    }
+    if !metadata.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|error| format!("could not resolve sidecar: {error}"))?;
+    if canonical.parent() != Some(canonical_parent) {
+        return Err("resolves outside the audio file's authorized directory".to_owned());
+    }
+    Ok(())
+}
+
 pub(crate) fn discover_sidecars(
     audio: &Path,
     directory_files: &mut HashMap<PathBuf, Vec<PathBuf>>,
@@ -1811,10 +1858,16 @@ pub(crate) fn discover_sidecars(
         embedded_artwork: None,
         notes: Vec::new(),
     };
-    let Some(parent) = audio.parent() else {
+    let Ok(canonical_audio) = std::fs::canonicalize(audio) else {
         return discovery;
     };
-    let files = directory_files
+    let Some(parent) = canonical_audio.parent() else {
+        return discovery;
+    };
+    let Some(canonical_parent) = std::fs::canonicalize(parent).ok() else {
+        return discovery;
+    };
+    let directory = directory_files
         .entry(parent.to_path_buf())
         .or_insert_with(|| {
             let mut files = std::fs::read_dir(parent)
@@ -1822,12 +1875,30 @@ pub(crate) fn discover_sidecars(
                 .flatten()
                 .flatten()
                 .map(|entry| entry.path())
-                .filter(|path| path.is_file())
                 .collect::<Vec<_>>();
             files.sort();
             files
-        });
-    let Some(stem) = audio.file_stem().and_then(|stem| stem.to_str()) else {
+        })
+        .clone();
+    let mut files = Vec::with_capacity(directory.len());
+    for path in directory {
+        match sidecar_entry_is_safe(&path, &canonical_parent) {
+            Ok(()) => files.push(path),
+            Err(reason) => {
+                let extension = path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if is_image_sidecar(&path) || matches!(extension.as_str(), "lrc" | "txt") {
+                    discovery
+                        .notes
+                        .push(format!("Ignored sidecar {}: {reason}", path.display()));
+                }
+            }
+        }
+    }
+    let Some(stem) = canonical_audio.file_stem().and_then(|stem| stem.to_str()) else {
         return discovery;
     };
     let stem = stem.to_lowercase();
@@ -2281,6 +2352,8 @@ fn make_candidate(
         source_fingerprint: flux_library::canonical::ContentFingerprint::of_file(&source_path).ok(),
         artwork: None,
         album_artwork: None,
+        artwork_cleared: false,
+        album_artwork_cleared: false,
         album_participants: Vec::new(),
         lyrics: None,
         lyrics_source: None,
@@ -3387,6 +3460,216 @@ fn apply_import_plan_canonical(
     Ok(report)
 }
 
+/// Shared blocking preflight used by both frontends and enforced again by
+/// [`apply_import_plan`]. Frontends may present the returned messages
+/// differently, but the correctness decisions are identical.
+#[must_use]
+pub fn import_preflight_issues(controller: &Controller, plan: &ImportPlan) -> Vec<String> {
+    import_preflight_issues_with_file_state(controller, plan, true)
+}
+
+fn import_preflight_issues_with_file_state(
+    controller: &Controller,
+    plan: &ImportPlan,
+    check_file_state: bool,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    let active_root = controller
+        .canonical_root()
+        .or_else(|| controller.portable_root());
+    if plan.library_session != controller.library_session()
+        || active_root != Some(plan.library_root.as_path())
+    {
+        issues.push(
+            "The active library changed after review. Reopen this draft against the current library."
+                .to_owned(),
+        );
+    }
+    if controller.storage_mode() == StorageMode::Canonical
+        && plan.storage == ImportStorage::Reference
+    {
+        issues.push(
+            "Canonical libraries require Copy into the library; reference-only storage is disabled."
+                .to_owned(),
+        );
+    }
+    if let Some(target) = &plan.target_album {
+        match controller.album(target.album_id) {
+            Some(album)
+                if album.owner_artist_id == target.owner_artist_id
+                    && album.title == target.title
+                    && album.release_type == target.release_type
+                    && album.cover == target.cover
+                    && album.track_order == target.track_order => {}
+            _ => issues.push(
+                "The destination Album changed since review. Choose it again before importing."
+                    .to_owned(),
+            ),
+        }
+    }
+    for (index, candidate) in plan.candidates.iter().enumerate() {
+        if candidate.decision() == ImportDecision::Skip {
+            continue;
+        }
+        let label = candidate.title().to_owned();
+        if check_file_state && !source_matches_review(candidate) {
+            issues.push(format!(
+                "Track {} “{}”: the source file is missing, unreadable, or changed since review.",
+                index + 1,
+                label
+            ));
+        }
+        if let Some(validation) = candidate.validation_error() {
+            issues.push(format!("Track {} “{}”: {validation}", index + 1, label));
+        }
+        if candidate.decision() == ImportDecision::ImportNew
+            && let Some(storage_error) = candidate.storage_error()
+        {
+            issues.push(format!("Track {} “{}”: {storage_error}", index + 1, label));
+        }
+        if candidate.decision() == ImportDecision::UpdateExisting {
+            match candidate.existing_match() {
+                Some(existing)
+                    if candidate.status().can_update_metadata()
+                        && controller.track(existing.track_id).is_some() => {}
+                Some(_) => issues.push(format!(
+                    "Track {} “{}”: the reviewed existing Track is no longer available for update.",
+                    index + 1,
+                    label
+                )),
+                None => issues.push(format!(
+                    "Track {} “{}”: no reviewed existing Track is available for this update.",
+                    index + 1,
+                    label
+                )),
+            }
+        }
+        if let Some(artist) = candidate.artist_id()
+            && controller.artist(artist).is_none()
+        {
+            issues.push(format!(
+                "Track {} “{}”: the selected Artist no longer exists.",
+                index + 1,
+                label
+            ));
+        }
+        for artist in candidate.album_participants() {
+            if controller.artist(*artist).is_none() {
+                issues.push(format!(
+                    "Track {} “{}”: an Album participant no longer exists.",
+                    index + 1,
+                    label
+                ));
+            }
+        }
+        for artist in candidate
+            .credits()
+            .iter()
+            .filter_map(|credit| credit.artist_id)
+        {
+            if controller.artist(artist).is_none() {
+                issues.push(format!(
+                    "Track {} “{}”: a credited Artist no longer exists.",
+                    index + 1,
+                    label
+                ));
+            }
+        }
+        for (kind, artwork, expected) in [
+            (
+                "Track artwork",
+                candidate.artwork_path(),
+                candidate.artwork_fingerprint(),
+            ),
+            (
+                "Album artwork",
+                candidate.album_artwork_path(),
+                candidate.album_artwork_fingerprint(),
+            ),
+        ] {
+            if !check_file_state {
+                break;
+            }
+            if let Some(artwork) = artwork {
+                let valid = expected.is_some_and(|expected| {
+                    flux_library::canonical::ContentFingerprint::of_file(artwork).ok()
+                        == Some(expected)
+                });
+                if !valid {
+                    issues.push(format!(
+                        "Track {} “{}”: {kind} {} is missing or changed since review.",
+                        index + 1,
+                        label,
+                        artwork.display()
+                    ));
+                }
+            }
+        }
+        if let (Some(title), Some(owner)) = (candidate.album(), candidate.artist_id()) {
+            let normalized = title.trim().to_lowercase();
+            let matches = controller
+                .albums_owned_by(owner)
+                .into_iter()
+                .filter(|album| {
+                    controller
+                        .album(*album)
+                        .is_some_and(|album| album.title.trim().to_lowercase() == normalized)
+                })
+                .count();
+            if matches > 1 {
+                issues.push(format!(
+                    "Track {} “{}”: several Albums normalize to “{}”; choose the intended Album explicitly.",
+                    index + 1,
+                    label,
+                    title
+                ));
+            }
+        }
+    }
+    issues.sort();
+    issues.dedup();
+    issues
+}
+
+/// Re-bases a reviewed plan after a same-session Organize mutation (creating
+/// an Artist/Album/cover) advances the canonical generation. Identity and
+/// every review-relevant snapshot are still revalidated before the generation
+/// advances, so an unrelated library change cannot silently widen the plan.
+pub fn rebase_import_baseline(
+    controller: &Controller,
+    plan: &mut ImportPlan,
+) -> Result<(), String> {
+    let active_root = controller
+        .canonical_root()
+        .or_else(|| controller.portable_root());
+    if plan.library_session != controller.library_session()
+        || active_root != Some(plan.library_root.as_path())
+    {
+        return Err(
+            "The active library changed; this import review cannot be rebased onto it.".to_owned(),
+        );
+    }
+    if let Some(target) = plan.target_album.as_ref() {
+        let album = controller.album(target.album_id).ok_or_else(|| {
+            "The destination Album no longer exists; re-select it before importing.".to_owned()
+        })?;
+        if album.owner_artist_id != target.owner_artist_id
+            || album.title != target.title
+            || album.release_type != target.release_type
+            || album.cover != target.cover
+            || album.track_order != target.track_order
+        {
+            return Err("The destination Album changed; re-select it before importing.".to_owned());
+        }
+    }
+    let generation = controller.generation();
+    plan.generation = generation;
+    if let Some(target) = plan.target_album.as_mut() {
+        target.generation = generation;
+    }
+    Ok(())
+}
+
 /// Applies reviewed decisions and prepared files. This is the only point
 /// where import changes enter the catalogue. New tracks are inserted into
 /// the runtime library, synced to the portable store, given overrides/artist
@@ -3435,16 +3718,15 @@ pub fn apply_import_plan(
     if plan.cancelled || prepared.cancelled {
         return Err("The import was cancelled; no catalogue changes were made.".to_owned());
     }
-    let active_root = controller
-        .canonical_root()
-        .or_else(|| controller.portable_root());
-    if plan.library_session != controller.library_session()
-        || active_root != Some(plan.library_root.as_path())
-    {
-        return Err(
-            "This import belongs to a library that is no longer active; review it again."
-                .to_owned(),
-        );
+    // File-state races are itemized per prepared candidate by the backend below;
+    // every plan-wide/identity/decision rule is still shared and enforced here.
+    let preflight = import_preflight_issues_with_file_state(controller, plan, false);
+    if !preflight.is_empty() {
+        return Err(format!(
+            "Import preflight found {} blocking issue(s); nothing was copied or published.\n{}",
+            preflight.len(),
+            preflight.join("\n")
+        ));
     }
     if controller.storage_mode() == StorageMode::Canonical {
         return apply_import_plan_canonical(controller, plan, prepared);
@@ -4445,11 +4727,11 @@ mod tests {
         fs::create_dir_all(&source_dir).expect("source dirs");
         let source = wav(&source_dir, "01 - Song.wav", 4_410, 0.2);
         fs::write(
-            source_dir.join("01 - Song.lrc"),
+            source_dir.join("01 - SONG.LRC"),
             b"[00:01.00]sidecar lyrics\n",
         )
         .expect("lyrics");
-        image_file(&source_dir, "01 - Song.png", image::ImageFormat::Png);
+        image_file(&source_dir, "01 - SONG.PNG", image::ImageFormat::Png);
         image_file(&source_dir, "cover.png", image::ImageFormat::Png);
         let (controller, _control) = canonical_controller(&root);
         let request = canonical_request(&controller, &root, vec![source], None);
@@ -4463,12 +4745,12 @@ mod tests {
         assert!(
             candidate
                 .lyrics_source_path()
-                .is_some_and(|path| path.ends_with("01 - Song.lrc"))
+                .is_some_and(|path| path.ends_with("01 - SONG.LRC"))
         );
         assert!(
             candidate
                 .artwork_path()
-                .is_some_and(|path| path.ends_with("01 - Song.png"))
+                .is_some_and(|path| path.ends_with("01 - SONG.PNG"))
         );
         assert!(
             candidate
@@ -4506,6 +4788,453 @@ mod tests {
             changed.artwork_path().is_some(),
             "the same-stem Track image remains valid after an Album change"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_discovery_rejects_symlinks_and_out_of_directory_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("sidecar-symlink-policy");
+        let root = dir.path().join("FluxLibrary");
+        let source_dir = dir.path().join("Artist/Album");
+        fs::create_dir_all(&source_dir).expect("source dirs");
+        let source = wav(&source_dir, "01 - Song.wav", 4_410, 0.2);
+        let outside = dir.path().join("outside");
+        let outside_cover = image_file(&outside, "cover.png", image::ImageFormat::Png);
+        let outside_track = image_file(&outside, "01 - Song.png", image::ImageFormat::Png);
+        symlink(&outside_cover, source_dir.join("cover.png")).expect("cover symlink");
+        symlink(&outside_track, source_dir.join("01 - Song.png")).expect("track symlink");
+        symlink(
+            outside.join("missing.lrc"),
+            source_dir.join("01 - Song.lrc"),
+        )
+        .expect("broken lyrics symlink");
+
+        let (controller, _control) = canonical_controller(&root);
+        let request = canonical_request(&controller, &root, vec![source], None);
+        let plan = prepare_import_plan(
+            request,
+            Arc::new(Mutex::new(ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let candidate = &plan.candidates[0];
+        assert!(candidate.lyrics_text().is_none());
+        assert!(candidate.artwork_path().is_none());
+        assert!(
+            candidate.album_artwork_path().is_none(),
+            "a cover symlink must never import the external target"
+        );
+        let notes = candidate.sidecar_notes().join(" ");
+        assert!(notes.contains("symbolic links"), "{notes}");
+        assert!(notes.contains("cover.png"), "{notes}");
+        assert!(notes.contains("01 - Song.png"), "{notes}");
+        assert!(notes.contains("01 - Song.lrc"), "{notes}");
+        controller.shutdown();
+    }
+
+    #[test]
+    fn draft_auto_artwork_keeps_provenance_without_depending_on_temp_paths() {
+        use crate::import_draft::{ImportDraft, ImportDraftArtworkOrigin};
+
+        let dir = TempDir::new("draft-auto-artwork");
+        let root = dir.path().join("FluxLibrary");
+        let source_dir = dir.path().join("Artist/Album");
+        fs::create_dir_all(&source_dir).expect("source dirs");
+        let source = wav(&source_dir, "01 - Song.wav", 4_410, 0.2);
+        image_file(&source_dir, "01 - Song.png", image::ImageFormat::Png);
+        image_file(&source_dir, "cover.png", image::ImageFormat::Png);
+        let (controller, _control) = canonical_controller(&root);
+        let prepare = || {
+            prepare_import_plan(
+                canonical_request(&controller, &root, vec![source.clone()], None),
+                Arc::new(Mutex::new(ImportProgress::default())),
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
+        let plan = prepare();
+        let draft = ImportDraft::capture(
+            &root,
+            Some(&plan),
+            std::slice::from_ref(&source),
+            false,
+            ImportStorage::Copy,
+            None,
+            Some(0),
+            &HashSet::new(),
+            false,
+        );
+        let saved = &draft.candidates[0];
+        assert_eq!(
+            saved.artwork_origin,
+            Some(ImportDraftArtworkOrigin::Sidecar)
+        );
+        assert_eq!(
+            saved.album_artwork_origin,
+            Some(ImportDraftArtworkOrigin::Sidecar)
+        );
+        assert!(
+            saved.artwork_source.is_none() && saved.album_artwork_source.is_none(),
+            "auto-discovered paths are never draft dependencies"
+        );
+        assert!(saved.artwork_fingerprint.is_some());
+        assert!(saved.album_artwork_fingerprint.is_some());
+
+        // Change the discovered track image and remove the cover before restore.
+        let replacement = image::RgbaImage::from_pixel(3, 3, image::Rgba([1, 2, 3, 255]));
+        replacement
+            .save_with_format(source_dir.join("01 - Song.png"), image::ImageFormat::Png)
+            .expect("replacement image");
+        fs::remove_file(source_dir.join("cover.png")).expect("remove cover");
+
+        let mut fresh = prepare();
+        let report = draft.apply_to(&mut fresh);
+        assert_eq!(report.restored, 1);
+        assert!(
+            fresh.candidates[0].artwork_path().is_none(),
+            "changed sidecar must not be silently substituted"
+        );
+        assert!(fresh.candidates[0].album_artwork_path().is_none());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Previously discovered"))
+        );
+    }
+
+    #[test]
+    fn draft_manual_artwork_is_fingerprint_bound_and_cleared_state_is_preserved() {
+        use crate::import_draft::{ImportDraft, ImportDraftArtworkOrigin};
+
+        let dir = TempDir::new("draft-manual-artwork");
+        let root = dir.path().join("FluxLibrary");
+        let source_dir = dir.path().join("Artist/Album");
+        fs::create_dir_all(&source_dir).expect("source dirs");
+        let source = wav(&source_dir, "01 - Song.wav", 4_410, 0.2);
+        let user_art = image_file(&dir.path().join("user"), "art.png", image::ImageFormat::Png);
+        let (controller, _control) = canonical_controller(&root);
+        let prepare = || {
+            prepare_import_plan(
+                canonical_request(&controller, &root, vec![source.clone()], None),
+                Arc::new(Mutex::new(ImportProgress::default())),
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
+        let mut plan = prepare();
+        plan.candidates[0]
+            .set_artwork(&user_art)
+            .expect("attach manual art");
+        let draft = ImportDraft::capture(
+            &root,
+            Some(&plan),
+            std::slice::from_ref(&source),
+            false,
+            ImportStorage::Copy,
+            None,
+            Some(0),
+            &HashSet::new(),
+            false,
+        );
+        assert_eq!(
+            draft.candidates[0].artwork_origin,
+            Some(ImportDraftArtworkOrigin::Manual)
+        );
+        assert_eq!(
+            draft.candidates[0].artwork_source.as_deref(),
+            Some(user_art.as_path())
+        );
+        assert!(draft.candidates[0].artwork_fingerprint.is_some());
+
+        // Same bytes restore; a changed file at the same path is rejected.
+        let mut same = prepare();
+        let same_report = draft.apply_to(&mut same);
+        assert!(same_report.missing_assets.is_empty());
+        assert_eq!(same.candidates[0].artwork_path(), Some(user_art.as_path()));
+        assert_eq!(
+            same.candidates[0].provenance().artwork,
+            Some(MetadataSource::Manual)
+        );
+
+        let mut changed_bytes = fs::read(&user_art).expect("art bytes");
+        changed_bytes.extend_from_slice(b"substituted");
+        fs::write(&user_art, changed_bytes).expect("mutate manual art");
+        let mut changed = prepare();
+        let report = draft.apply_to(&mut changed);
+        assert!(changed.candidates[0].artwork_path().is_none());
+        assert!(report.missing_assets.contains(&user_art));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("changed since review"))
+        );
+
+        // Explicit clearing of a fresh auto suggestion survives restoration.
+        image_file(&source_dir, "cover.png", image::ImageFormat::Png);
+        let mut cleared_plan = prepare();
+        assert!(cleared_plan.candidates[0].album_artwork_path().is_some());
+        cleared_plan.candidates[0].clear_album_artwork();
+        let cleared_draft = ImportDraft::capture(
+            &root,
+            Some(&cleared_plan),
+            std::slice::from_ref(&source),
+            false,
+            ImportStorage::Copy,
+            None,
+            Some(0),
+            &HashSet::new(),
+            false,
+        );
+        assert!(cleared_draft.candidates[0].album_artwork_cleared);
+        let mut reanalysed = prepare();
+        assert!(reanalysed.candidates[0].album_artwork_path().is_some());
+        cleared_draft.apply_to(&mut reanalysed);
+        assert!(
+            reanalysed.candidates[0].album_artwork_path().is_none(),
+            "a user's removal of auto artwork must be preserved"
+        );
+    }
+
+    #[test]
+    fn replayed_draft_skips_audio_published_by_the_previous_commit() {
+        use crate::import_draft::ImportDraft;
+
+        let dir = TempDir::new("draft-replay-duplicate");
+        let root = dir.path().join("FluxLibrary");
+        let source_dir = dir.path().join("Artist/Album");
+        fs::create_dir_all(&source_dir).expect("source dirs");
+        let source = wav(&source_dir, "01 - Song.wav", 4_410, 0.2);
+        let (mut controller, _control) = canonical_controller(&root);
+        let prepare = |controller: &Controller| {
+            prepare_import_plan(
+                canonical_request(controller, &root, vec![source.clone()], None),
+                Arc::new(Mutex::new(ImportProgress::default())),
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
+        let first = prepare(&controller);
+        let draft = ImportDraft::capture(
+            &root,
+            Some(&first),
+            std::slice::from_ref(&source),
+            false,
+            ImportStorage::Copy,
+            None,
+            Some(0),
+            &HashSet::new(),
+            false,
+        );
+        assert_eq!(
+            draft.candidates[0].existing_duplicate_at_capture,
+            Some(false)
+        );
+        assert_eq!(draft.candidates[0].decision, "import");
+        controller
+            .apply_import_plan(&first, &prepared_for(&first))
+            .expect("publish first import");
+        assert_eq!(controller.tracks().len(), 1);
+
+        // Simulate a crash before the draft was cleared: replaying it against
+        // the now-populated library must not import the same audio again.
+        let mut fresh = prepare(&controller);
+        assert!(matches!(
+            fresh.candidates[0].status(),
+            CandidateStatus::SameContent {
+                track_id: Some(_),
+                ..
+            }
+        ));
+        let report = draft.apply_to(&mut fresh);
+        assert_eq!(fresh.candidates[0].decision(), ImportDecision::Skip);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("prevent duplicate publication"))
+        );
+        assert!(!fresh.can_import());
+        assert_eq!(controller.tracks().len(), 1);
+    }
+
+    #[test]
+    fn replayed_explicit_duplicate_import_skips_after_publishing_a_new_match() {
+        use crate::import_draft::ImportDraft;
+
+        let dir = TempDir::new("draft-replay-explicit-duplicate");
+        let root = dir.path().join("FluxLibrary");
+        let (mut controller, _control) = canonical_controller(&root);
+        let original = wav(&dir.path().join("Artist/Album"), "original.wav", 4_410, 0.2);
+        controller
+            .import_files(std::slice::from_ref(&original), false)
+            .expect("base import");
+        let duplicate = dir.path().join("incoming/Original Copy.wav");
+        fs::create_dir_all(duplicate.parent().expect("parent")).expect("incoming dir");
+        fs::copy(&original, &duplicate).expect("identical copy");
+        let prepare = |controller: &Controller| {
+            prepare_import_plan(
+                canonical_request(controller, &root, vec![duplicate.clone()], None),
+                Arc::new(Mutex::new(ImportProgress::default())),
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
+        let mut first = prepare(&controller);
+        assert!(matches!(
+            first.candidates[0].status(),
+            CandidateStatus::SameContent {
+                track_id: Some(_),
+                ..
+            }
+        ));
+        first.candidates[0].set_decision(ImportDecision::ImportNew);
+        let draft = ImportDraft::capture(
+            &root,
+            Some(&first),
+            std::slice::from_ref(&duplicate),
+            false,
+            ImportStorage::Copy,
+            None,
+            Some(0),
+            &HashSet::new(),
+            false,
+        );
+        assert_eq!(draft.candidates[0].existing_match_ids_at_capture.len(), 1);
+        controller
+            .apply_import_plan(&first, &prepared_for(&first))
+            .expect("publish explicit separate duplicate");
+        assert_eq!(controller.tracks().len(), 2);
+
+        let mut replay = prepare(&controller);
+        assert!(matches!(
+            replay.candidates[0].status(),
+            CandidateStatus::SameContent {
+                track_id: Some(_),
+                ..
+            } | CandidateStatus::AmbiguousAudio(_)
+        ));
+        let report = draft.apply_to(&mut replay);
+        assert_eq!(replay.candidates[0].decision(), ImportDecision::Skip);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("prevent duplicate publication"))
+        );
+    }
+
+    #[test]
+    fn schema_one_draft_artwork_without_fingerprint_fails_closed() {
+        use crate::import_draft::ImportDraft;
+
+        let dir = TempDir::new("draft-legacy-artwork");
+        let root = dir.path().join("FluxLibrary");
+        let source_dir = dir.path().join("Artist/Album");
+        fs::create_dir_all(&source_dir).expect("source dirs");
+        let source = wav(&source_dir, "01 - Song.wav", 4_410, 0.2);
+        let user_art = image_file(
+            &dir.path().join("user"),
+            "legacy.png",
+            image::ImageFormat::Png,
+        );
+        let (controller, _control) = canonical_controller(&root);
+        let mut plan = prepare_import_plan(
+            canonical_request(&controller, &root, vec![source.clone()], None),
+            Arc::new(Mutex::new(ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        plan.candidates[0]
+            .set_artwork(&user_art)
+            .expect("attach art");
+        let draft = ImportDraft::capture(
+            &root,
+            Some(&plan),
+            std::slice::from_ref(&source),
+            false,
+            ImportStorage::Copy,
+            None,
+            Some(0),
+            &HashSet::new(),
+            false,
+        );
+        let mut value = serde_json::to_value(&draft).expect("draft value");
+        value["version"] = serde_json::json!(1);
+        let candidate = value["candidates"][0]
+            .as_object_mut()
+            .expect("candidate object");
+        for field in [
+            "artwork_origin",
+            "artwork_fingerprint",
+            "artwork_cleared",
+            "album_artwork_origin",
+            "album_artwork_fingerprint",
+            "album_artwork_cleared",
+            "existing_duplicate_at_capture",
+            "existing_match_ids_at_capture",
+        ] {
+            candidate.remove(field);
+        }
+        let legacy: ImportDraft = serde_json::from_value(value).expect("deserialize v1");
+        assert_eq!(legacy.version, 1);
+        let mut fresh = prepare_import_plan(
+            canonical_request(&controller, &root, vec![source], None),
+            Arc::new(Mutex::new(ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let report = legacy.apply_to(&mut fresh);
+        assert!(fresh.candidates[0].artwork_path().is_none());
+        assert!(report.missing_assets.contains(&user_art));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("no provenance fingerprint"))
+        );
+    }
+
+    #[test]
+    fn shared_preflight_detects_changed_source_and_artwork_before_publication() {
+        let dir = TempDir::new("shared-preflight-file-state");
+        let root = dir.path().join("FluxLibrary");
+        let source_dir = dir.path().join("Artist/Album");
+        fs::create_dir_all(&source_dir).expect("source dirs");
+        let source = wav(&source_dir, "01 - Song.wav", 4_410, 0.2);
+        let art = image_file(&dir.path().join("user"), "art.png", image::ImageFormat::Png);
+        let (mut controller, _control) = canonical_controller(&root);
+        let mut plan = prepare_import_plan(
+            canonical_request(&controller, &root, vec![source.clone()], None),
+            Arc::new(Mutex::new(ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        plan.candidates[0].set_artwork(&art).expect("attach art");
+        assert!(super::import_preflight_issues(&controller, &plan).is_empty());
+
+        fs::write(&source, b"source changed after review").expect("mutate source");
+        let mut art_bytes = fs::read(&art).expect("art bytes");
+        art_bytes.extend_from_slice(b"changed");
+        fs::write(&art, art_bytes).expect("mutate artwork");
+        let issues = super::import_preflight_issues(&controller, &plan);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("source file is missing, unreadable, or changed")),
+            "{issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("Track artwork") && issue.contains("changed")),
+            "{issues:?}"
+        );
+        let result = controller.apply_import_plan(&plan, &prepared_for(&plan));
+        if let Ok(report) = result {
+            assert_eq!(
+                report.imported + report.updated,
+                0,
+                "stale source/artwork must not publish: {report:?}"
+            );
+            assert!(report.failed > 0, "{report:?}");
+        }
+        assert_eq!(controller.tracks().len(), 0);
     }
 
     #[test]

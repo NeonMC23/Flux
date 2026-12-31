@@ -5882,14 +5882,15 @@ impl FluxReady {
     /// intentional review-time changes. Refresh the reviewed generation so the
     /// final atomic batch is not rejected as stale by our own edits.
     fn refresh_import_baseline(&mut self) {
-        let generation = self.controller.generation();
-        if let Some(manager) = self.import_manager.as_mut()
-            && let Some(plan) = manager.plan.as_mut()
+        let result = self
+            .import_manager
+            .as_mut()
+            .and_then(|manager| manager.plan.as_mut())
+            .map(|plan| flux_app::import::rebase_import_baseline(&self.controller, plan));
+        if let Some(Err(error)) = result
+            && let Some(manager) = self.import_manager.as_mut()
         {
-            plan.generation = generation;
-            if let Some(target) = plan.target_album.as_mut() {
-                target.generation = generation;
-            }
+            manager.error = Some(error);
         }
     }
 
@@ -5964,113 +5965,7 @@ impl FluxReady {
     /// Structured preflight for the reviewed plan. Blocking issues are shown
     /// before any file work starts, keeping the draft and its decisions.
     fn import_preflight_issues(&self, plan: &ImportPlan) -> Vec<String> {
-        let mut issues = Vec::new();
-        let active_root = self
-            .controller
-            .canonical_root()
-            .or_else(|| self.controller.portable_root());
-        if plan.library_session != self.controller.library_session()
-            || active_root != Some(plan.library_root.as_path())
-        {
-            issues.push(
-                "The active library changed after review. Reopen this draft against the current library."
-                    .to_owned(),
-            );
-        }
-        if let Some(target) = &plan.target_album {
-            match self.controller.album(target.album_id) {
-                Some(album)
-                    if album.owner_artist_id == target.owner_artist_id
-                        && album.title == target.title
-                        && album.release_type == target.release_type
-                        && album.track_order == target.track_order => {}
-                _ => issues.push(
-                    "The destination Album changed since review. Choose it again before importing."
-                        .to_owned(),
-                ),
-            }
-        }
-        for (index, candidate) in plan.candidates.iter().enumerate() {
-            if candidate.decision() == ImportDecision::Skip {
-                continue;
-            }
-            let label = candidate.title().to_owned();
-            if !candidate.source_path().is_file() {
-                issues.push(format!(
-                    "Track {} “{}”: the source file is missing or unreadable.",
-                    index + 1,
-                    label
-                ));
-            }
-            if let Some(artist) = candidate.artist_id()
-                && self.controller.artist(artist).is_none()
-            {
-                issues.push(format!(
-                    "Track {} “{}”: the selected Artist no longer exists.",
-                    index + 1,
-                    label
-                ));
-            }
-            for artist in candidate.album_participants() {
-                if self.controller.artist(*artist).is_none() {
-                    issues.push(format!(
-                        "Track {} “{}”: an Album participant no longer exists.",
-                        index + 1,
-                        label
-                    ));
-                }
-            }
-            for artist in candidate
-                .credits()
-                .iter()
-                .filter_map(|credit| credit.artist_id)
-            {
-                if self.controller.artist(artist).is_none() {
-                    issues.push(format!(
-                        "Track {} “{}”: a credited Artist no longer exists.",
-                        index + 1,
-                        label
-                    ));
-                }
-            }
-            for artwork in [candidate.artwork_path(), candidate.album_artwork_path()]
-                .into_iter()
-                .flatten()
-            {
-                if !artwork.is_file() {
-                    issues.push(format!(
-                        "Track {} “{}”: artwork {} is missing.",
-                        index + 1,
-                        label,
-                        artwork.display()
-                    ));
-                }
-            }
-            if let (Some(title), Some(owner)) = (candidate.album(), candidate.artist_id()) {
-                let normalized = title.trim().to_lowercase();
-                let matches = self
-                    .controller
-                    .albums_owned_by(owner)
-                    .into_iter()
-                    .filter(|album| {
-                        self.controller
-                            .album(*album)
-                            .is_some_and(|album| album.title.trim().to_lowercase() == normalized)
-                    })
-                    .count();
-                if matches > 1 {
-                    issues.push(format!(
-                        "Track {} “{}”: several Albums normalize to “{}”; choose the intended Album explicitly.",
-                        index + 1,
-                        label,
-                        title
-                    ));
-                }
-            }
-        }
-        issues.sort();
-        issues.dedup();
-        issues
+        flux_app::import::import_preflight_issues(&self.controller, plan)
     }
 
     fn start_import_copy(&mut self) -> Task<Message> {

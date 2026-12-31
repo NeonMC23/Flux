@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent};
+use flux_app::import::import_preflight_issues;
 use flux_app::{
     ImportDecision, ImportPlan, ImportProgress, ImportRequest, ImportStorage, PreparedImport,
     ReleaseType, prepare_import_files, prepare_import_plan,
@@ -408,6 +409,15 @@ impl Tui {
             ui.error = Some(plan.blocking_reason().unwrap_or_else(|| {
                 "Fix the highlighted review fields before preparing the import.".to_owned()
             }));
+            return;
+        }
+        let preflight = import_preflight_issues(&self.controller, &plan);
+        if !preflight.is_empty() {
+            ui.error = Some(format!(
+                "Import preflight found {} blocking issue(s); the draft and all decisions are preserved.\n{}",
+                preflight.len(),
+                preflight.join("\n")
+            ));
             return;
         }
         let progress = Arc::new(Mutex::new(ImportProgress::default()));

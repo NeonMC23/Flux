@@ -32,12 +32,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ArtistId, ImportAlbumTarget, ImportCandidate, ImportCredit, ImportDecision};
+use flux_library::canonical::ContentFingerprint;
+
+use crate::{
+    ArtistId, ImportAlbumTarget, ImportCandidate, ImportCredit, ImportDecision, MetadataSource,
+};
 use crate::{ImportPlan, ImportStorage, ReleaseType, TrackId};
 
-/// Current draft journal schema. Older versions are rejected rather than
-/// guessed; they are preserved for inspection.
-pub const IMPORT_DRAFT_VERSION: u32 = 1;
+/// Current draft journal schema. Version 1 is still readable and is migrated
+/// fail-closed on restore: its artwork paths lack provenance/fingerprints and
+/// are never silently reattached.
+pub const IMPORT_DRAFT_VERSION: u32 = 2;
+
+/// Provenance of a persisted artwork selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportDraftArtworkOrigin {
+    /// Explicitly selected by the user; the path is durable and fingerprinted.
+    Manual,
+    /// Automatically discovered beside the source and re-discovered on restore.
+    Sidecar,
+    /// Extracted from embedded audio tags and re-extracted on restore.
+    Embedded,
+}
 
 /// Journals older than this are ignored and removed on discovery.
 pub const IMPORT_DRAFT_TTL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -101,10 +118,40 @@ pub struct ImportDraftCandidate {
     pub owner_index: usize,
     /// Additional Album participants.
     pub album_participants: Vec<u64>,
-    /// Track artwork source selected by the user.
+    /// Durable Track artwork path. Present only for explicitly selected
+    /// artwork on schema 2 (or as an unverified legacy hint in schema 1).
+    #[serde(default)]
     pub artwork_source: Option<PathBuf>,
-    /// Album artwork source selected by the user.
+    /// Album artwork path under the same rules as `artwork_source`.
+    #[serde(default)]
     pub album_artwork_source: Option<PathBuf>,
+    /// Track artwork provenance.
+    #[serde(default)]
+    pub artwork_origin: Option<ImportDraftArtworkOrigin>,
+    /// Album artwork provenance.
+    #[serde(default)]
+    pub album_artwork_origin: Option<ImportDraftArtworkOrigin>,
+    /// Fingerprint of the selected/discovered Track artwork.
+    #[serde(default)]
+    pub artwork_fingerprint: Option<ContentFingerprint>,
+    /// Fingerprint of the selected/discovered Album artwork.
+    #[serde(default)]
+    pub album_artwork_fingerprint: Option<ContentFingerprint>,
+    /// User explicitly removed the auto/manual Track artwork suggestion.
+    #[serde(default)]
+    pub artwork_cleared: bool,
+    /// User explicitly removed the auto/manual Album artwork suggestion.
+    #[serde(default)]
+    pub album_artwork_cleared: bool,
+    /// Whether a conflict/existing-library match was already present when
+    /// this candidate was originally reviewed.
+    #[serde(default)]
+    pub existing_duplicate_at_capture: Option<bool>,
+    /// Existing TrackIds that matched at review capture. Replay is allowed
+    /// only while the exact same match set remains; a newly appearing match
+    /// indicates the draft was already published and must not duplicate it.
+    #[serde(default)]
+    pub existing_match_ids_at_capture: Vec<u64>,
     /// Reviewed lyrics text. Bound by the journal size limit.
     pub lyrics_text: Option<String>,
     /// Duplicate decision.
@@ -295,8 +342,198 @@ impl ImportDraft {
     }
 }
 
+fn exact_existing_match_ids(status: &crate::CandidateStatus) -> Vec<u64> {
+    let mut ids = match status {
+        crate::CandidateStatus::ExistingPath(id) => vec![id.get()],
+        crate::CandidateStatus::SameContent {
+            track_id: Some(id), ..
+        } => vec![id.get()],
+        crate::CandidateStatus::AmbiguousAudio(ids) => ids.iter().map(|id| id.get()).collect(),
+        _ => Vec::new(),
+    };
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn capture_artwork(
+    provenance: Option<MetadataSource>,
+    source: Option<&Path>,
+    fingerprint: Option<ContentFingerprint>,
+) -> (
+    Option<ImportDraftArtworkOrigin>,
+    Option<PathBuf>,
+    Option<ContentFingerprint>,
+) {
+    match provenance {
+        Some(MetadataSource::Manual) => (
+            Some(ImportDraftArtworkOrigin::Manual),
+            source.map(Path::to_path_buf),
+            fingerprint,
+        ),
+        Some(MetadataSource::SidecarArtwork) => {
+            (Some(ImportDraftArtworkOrigin::Sidecar), None, fingerprint)
+        }
+        Some(MetadataSource::EmbeddedArtwork) => {
+            (Some(ImportDraftArtworkOrigin::Embedded), None, fingerprint)
+        }
+        _ => (None, None, None),
+    }
+}
+
+struct ArtworkRestore<'a> {
+    album: bool,
+    label: &'a str,
+    cleared: bool,
+    origin: Option<ImportDraftArtworkOrigin>,
+    source: Option<&'a Path>,
+    fingerprint: Option<ContentFingerprint>,
+}
+
+fn restore_candidate_artwork(
+    candidate: &mut ImportCandidate,
+    report: &mut ImportDraftRestoreReport,
+    artwork: ArtworkRestore<'_>,
+) {
+    let ArtworkRestore {
+        album,
+        label,
+        cleared,
+        origin,
+        source,
+        fingerprint,
+    } = artwork;
+    let current_path = if album {
+        candidate.album_artwork_path()
+    } else {
+        candidate.artwork_path()
+    }
+    .map(Path::to_path_buf);
+    let current_fingerprint = if album {
+        candidate.album_artwork_fingerprint()
+    } else {
+        candidate.artwork_fingerprint()
+    };
+    let current_origin = if album {
+        candidate.provenance().album_artwork
+    } else {
+        candidate.provenance().artwork
+    };
+    let clear = |candidate: &mut ImportCandidate| {
+        if album {
+            candidate.clear_album_artwork();
+        } else {
+            candidate.clear_artwork();
+        }
+    };
+    if cleared {
+        clear(candidate);
+        return;
+    }
+    match origin {
+        Some(ImportDraftArtworkOrigin::Manual) => {
+            let Some(path) = source else {
+                report.warnings.push(format!(
+                    "Saved {label} has no durable source path and was not reattached."
+                ));
+                clear(candidate);
+                return;
+            };
+            let Some(expected) = fingerprint else {
+                report.missing_assets.push(path.to_path_buf());
+                report.warnings.push(format!(
+                    "Saved {label} {} has no provenance fingerprint and was not reattached; re-select it explicitly if desired.",
+                    path.display()
+                ));
+                clear(candidate);
+                return;
+            };
+            match ContentFingerprint::of_file(path) {
+                Ok(actual) if actual == expected => {
+                    if current_path.as_deref() != Some(path)
+                        || current_fingerprint != Some(expected)
+                    {
+                        let result = if album {
+                            candidate.set_album_artwork(path)
+                        } else {
+                            candidate.set_artwork(path)
+                        };
+                        if let Err(error) = result {
+                            report
+                                .warnings
+                                .push(format!("Saved {label} could not be restored: {error}"));
+                        }
+                    }
+                }
+                Ok(_) => {
+                    report.missing_assets.push(path.to_path_buf());
+                    report.warnings.push(format!(
+                        "Saved {label} {} changed since review and was not attached; re-select it explicitly if desired.",
+                        path.display()
+                    ));
+                    clear(candidate);
+                }
+                Err(_) => {
+                    report.missing_assets.push(path.to_path_buf());
+                    report.warnings.push(format!(
+                        "Saved {label} {} is missing or unreadable and was not attached.",
+                        path.display()
+                    ));
+                    clear(candidate);
+                }
+            }
+        }
+        Some(origin @ (ImportDraftArtworkOrigin::Sidecar | ImportDraftArtworkOrigin::Embedded)) => {
+            let expected_origin = match origin {
+                ImportDraftArtworkOrigin::Sidecar => MetadataSource::SidecarArtwork,
+                _ => MetadataSource::EmbeddedArtwork,
+            };
+            let same_discovery = fingerprint.is_some_and(|expected| {
+                current_fingerprint == Some(expected) && current_origin == Some(expected_origin)
+            });
+            if !same_discovery {
+                if current_path.is_some() {
+                    // Re-analysis found different automatic artwork. Never
+                    // silently substitute it for the reviewed draft asset.
+                    clear(candidate);
+                }
+                report.warnings.push(format!(
+                    "Previously discovered {label} is no longer available or changed; re-attach it explicitly if desired."
+                ));
+            }
+        }
+        None => {
+            if let Some(path) = source {
+                // Schema-1 drafts persisted raw paths without provenance or
+                // fingerprints. Fail closed rather than trust a potentially
+                // temporary or substituted path.
+                report.missing_assets.push(path.to_path_buf());
+                report.warnings.push(format!(
+                    "Legacy draft {label} {} has no provenance fingerprint and was not reattached; re-select it explicitly if desired.",
+                    path.display()
+                ));
+                if current_path.is_some() {
+                    clear(candidate);
+                }
+            }
+        }
+    }
+}
+
 impl ImportDraftCandidate {
     fn capture(candidate: &ImportCandidate, checked: bool) -> Self {
+        let (artwork_origin, artwork_source, artwork_fingerprint) = capture_artwork(
+            candidate.provenance().artwork,
+            candidate.artwork_path(),
+            candidate.artwork_fingerprint(),
+        );
+        let (album_artwork_origin, album_artwork_source, album_artwork_fingerprint) =
+            capture_artwork(
+                candidate.provenance().album_artwork,
+                candidate.album_artwork_path(),
+                candidate.album_artwork_fingerprint(),
+            );
+        let existing_match_ids_at_capture = exact_existing_match_ids(candidate.status());
         Self {
             source_path: candidate.source_path().to_path_buf(),
             title: candidate.title().to_owned(),
@@ -321,8 +558,16 @@ impl ImportDraftCandidate {
                 .iter()
                 .map(|artist| artist.get())
                 .collect(),
-            artwork_source: candidate.artwork_path().map(Path::to_path_buf),
-            album_artwork_source: candidate.album_artwork_path().map(Path::to_path_buf),
+            artwork_source,
+            album_artwork_source,
+            artwork_origin,
+            album_artwork_origin,
+            artwork_fingerprint,
+            album_artwork_fingerprint,
+            artwork_cleared: candidate.artwork_cleared(),
+            album_artwork_cleared: candidate.album_artwork_cleared(),
+            existing_duplicate_at_capture: Some(!existing_match_ids_at_capture.is_empty()),
+            existing_match_ids_at_capture,
             lyrics_text: candidate.lyrics_text().map(str::to_owned),
             decision: decision_name(candidate.decision()).to_owned(),
             checked,
@@ -392,36 +637,61 @@ impl ImportDraftCandidate {
                 candidate.add_album_participant(participant);
             }
         }
-        if let Some(path) = self.artwork_source.as_ref() {
-            if path.is_file() {
-                if candidate.artwork_path() != Some(path.as_path())
-                    && let Err(error) = candidate.set_artwork(path)
-                {
-                    report
-                        .warnings
-                        .push(format!("Track artwork could not be restored: {error}"));
-                }
-            } else {
-                report.missing_assets.push(path.clone());
-            }
-        }
-        if let Some(path) = self.album_artwork_source.as_ref() {
-            if path.is_file() {
-                if candidate.album_artwork_path() != Some(path.as_path())
-                    && let Err(error) = candidate.set_album_artwork(path)
-                {
-                    report
-                        .warnings
-                        .push(format!("Album artwork could not be restored: {error}"));
-                }
-            } else {
-                report.missing_assets.push(path.clone());
-            }
-        }
+        restore_candidate_artwork(
+            candidate,
+            report,
+            ArtworkRestore {
+                album: false,
+                label: "Track artwork",
+                cleared: self.artwork_cleared,
+                origin: self.artwork_origin,
+                source: self.artwork_source.as_deref(),
+                fingerprint: self.artwork_fingerprint,
+            },
+        );
+        restore_candidate_artwork(
+            candidate,
+            report,
+            ArtworkRestore {
+                album: true,
+                label: "Album artwork",
+                cleared: self.album_artwork_cleared,
+                origin: self.album_artwork_origin,
+                source: self.album_artwork_source.as_deref(),
+                fingerprint: self.album_artwork_fingerprint,
+            },
+        );
         if candidate.lyrics_text() != self.lyrics_text.as_deref() {
             candidate.set_lyrics_text(self.lyrics_text.clone());
         }
-        candidate.set_decision(decision_from_name(&self.decision));
+        let desired = decision_from_name(&self.decision);
+        let fresh_matches = exact_existing_match_ids(candidate.status());
+        let mut saved_matches = self.existing_match_ids_at_capture.clone();
+        saved_matches.sort_unstable();
+        saved_matches.dedup();
+        let same_reviewed_matches = self.existing_duplicate_at_capture == Some(true)
+            && !saved_matches.is_empty()
+            && saved_matches == fresh_matches;
+        if desired == ImportDecision::ImportNew
+            && !fresh_matches.is_empty()
+            && !same_reviewed_matches
+        {
+            report.warnings.push(format!(
+                "Reviewed import for {} now matches an existing library Track; it was skipped to prevent duplicate publication.",
+                candidate.source_path().display()
+            ));
+            candidate.set_decision(ImportDecision::Skip);
+        } else if desired == ImportDecision::UpdateExisting
+            && !candidate.status().can_update_metadata()
+        {
+            report.warnings.push(format!(
+                "Reviewed update for {} no longer has a unique exact-audio match; it was skipped.",
+                candidate.source_path().display()
+            ));
+            candidate.set_decision(ImportDecision::Skip);
+        } else {
+            candidate.set_decision(desired);
+        }
     }
 }
 
@@ -606,7 +876,7 @@ pub fn load_draft_in(
     let bytes = std::fs::read(&path).map_err(|error| ImportDraftError::Io(error.to_string()))?;
     let draft: ImportDraft = serde_json::from_slice(&bytes)
         .map_err(|error| ImportDraftError::Corrupt(error.to_string()))?;
-    if draft.version != IMPORT_DRAFT_VERSION {
+    if !(1..=IMPORT_DRAFT_VERSION).contains(&draft.version) {
         return Err(ImportDraftError::UnsupportedVersion(draft.version));
     }
     if draft.library_root != library_root {
@@ -740,6 +1010,14 @@ mod tests {
                 album_participants: vec![8],
                 artwork_source: None,
                 album_artwork_source: None,
+                artwork_origin: None,
+                album_artwork_origin: None,
+                artwork_fingerprint: None,
+                album_artwork_fingerprint: None,
+                artwork_cleared: false,
+                album_artwork_cleared: false,
+                existing_duplicate_at_capture: Some(false),
+                existing_match_ids_at_capture: Vec::new(),
                 lyrics_text: Some("[00:01.00]line".to_owned()),
                 decision: "skip".to_owned(),
                 checked: true,
@@ -765,6 +1043,48 @@ mod tests {
         assert_eq!(loaded, draft);
         clear_draft_in(&drafts, &root);
         assert!(load_draft_in(&drafts, &root).expect("load").is_none());
+    }
+
+    #[test]
+    fn version_one_draft_loads_with_defaulted_provenance_for_fail_closed_migration() {
+        let dir = TempDir::new("import-draft-v1");
+        let root = dir.path().join("Library");
+        let drafts = dir.path().join("drafts");
+        std::fs::create_dir_all(&drafts).expect("drafts");
+        let mut value = serde_json::to_value(sample_draft(&root)).expect("draft value");
+        value["version"] = serde_json::json!(1);
+        let candidate = value["candidates"][0]
+            .as_object_mut()
+            .expect("candidate object");
+        for field in [
+            "artwork_origin",
+            "artwork_fingerprint",
+            "artwork_cleared",
+            "album_artwork_origin",
+            "album_artwork_fingerprint",
+            "album_artwork_cleared",
+            "existing_duplicate_at_capture",
+            "existing_match_ids_at_capture",
+        ] {
+            candidate.remove(field);
+        }
+        std::fs::write(
+            draft_path_in(&drafts, &root),
+            serde_json::to_vec_pretty(&value).expect("v1 bytes"),
+        )
+        .expect("write v1");
+        let loaded = load_draft_in(&drafts, &root)
+            .expect("v1 loads")
+            .expect("draft exists");
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.candidates[0].artwork_origin, None);
+        assert_eq!(loaded.candidates[0].artwork_fingerprint, None);
+        assert!(!loaded.candidates[0].artwork_cleared);
+        assert!(
+            loaded.candidates[0]
+                .existing_match_ids_at_capture
+                .is_empty()
+        );
     }
 
     #[test]
