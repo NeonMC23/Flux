@@ -51,6 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flux_core::{ArtistId, TrackId};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::fs_ops::{is_link_or_reparse, write_atomic as write_atomic_shared};
@@ -1024,6 +1025,40 @@ fn reject_symlink_escape(root: &Path, rel: &RelPath) -> Result<(), CanonicalErro
     Ok(())
 }
 
+fn reject_symlink_escape_cached(
+    root: &Path,
+    rel: &RelPath,
+    checked: &mut HashSet<PathBuf>,
+) -> Result<(), CanonicalError> {
+    let os = rel.to_os_path().ok_or(CanonicalError::InvalidPath(
+        PathValidationError::NonUtf8Component,
+    ))?;
+    let mut current = root.to_path_buf();
+    for component in os.components() {
+        let Component::Normal(component) = component else {
+            return Err(CanonicalError::InvalidPath(PathValidationError::Absolute));
+        };
+        current.push(component);
+        if checked.contains(&current) {
+            continue;
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if is_link_or_reparse(&metadata) => {
+                return Err(CanonicalError::Invalid(format!(
+                    "path {} contains a symbolic link",
+                    rel.display_lossy()
+                )));
+            }
+            Ok(_) => {
+                checked.insert(current.clone());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 fn valid_library_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -1060,6 +1095,48 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path, file: &str) -> Result<T,
         file: file.to_owned(),
         message: err.to_string(),
     })
+}
+
+/// Reads and parses independent entity files using bounded scoped workers.
+/// Results are flattened in input order, so the first error (and therefore
+/// fail-closed diagnostics) is deterministic regardless of thread timing.
+fn read_json_many<T: DeserializeOwned + Send>(
+    jobs: Vec<(PathBuf, String)>,
+) -> Result<Vec<T>, CanonicalError> {
+    if jobs.len() < 64 {
+        return jobs
+            .into_iter()
+            .map(|(path, file)| read_json(&path, &file))
+            .collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(jobs.len());
+    let chunk_size = jobs.len().div_ceil(workers);
+    let batches = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in jobs.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|(path, file)| read_json::<T>(path, file))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("entity reader worker panicked"))
+            .collect::<Vec<Vec<Result<T, CanonicalError>>>>()
+    });
+    let mut values = Vec::with_capacity(jobs.len());
+    for batch in batches {
+        for result in batch {
+            values.push(result?);
+        }
+    }
+    Ok(values)
 }
 
 fn check_header(
@@ -1381,6 +1458,7 @@ impl CanonicalLibrary {
         let mut track_records = BTreeMap::new();
         let mut playlist_paths = BTreeMap::new();
         let mut seen_audio_paths = HashSet::new();
+        let mut album_owners: HashMap<u64, ArtistId> = HashMap::with_capacity(catalog.albums.len());
 
         for entry in &catalog.artists {
             let id = ArtistId::new(entry.id);
@@ -1445,6 +1523,7 @@ impl CanonicalLibrary {
                 )));
             }
             album_participants_by_id.insert(id, participant_ids);
+            album_owners.insert(id.get(), owner);
         }
         for entry in &catalog.tracks {
             let id = TrackId::new(entry.id);
@@ -1541,11 +1620,20 @@ impl CanonicalLibrary {
             "playlist",
         )?;
 
+        let mut symlink_cache = HashSet::new();
+        let artist_jobs = artist_paths
+            .values()
+            .map(|rel| {
+                Ok::<_, CanonicalError>((
+                    safe_join(&root, rel)?.join("artist.flux"),
+                    format!("{}.flux", rel.display_lossy()),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let artist_dtos: Vec<ArtistEntityDto> = read_json_many(artist_jobs)?;
         let mut artists = BTreeMap::new();
-        for (id, rel) in &artist_paths {
+        for ((id, rel), dto) in artist_paths.iter().zip(artist_dtos) {
             let file = format!("{}.flux", rel.display_lossy());
-            let dto: ArtistEntityDto =
-                read_json(&safe_join(&root, rel)?.join("artist.flux"), &file)?;
             check_header(dto.schema_version, &dto.kind, &file, ARTIST_KIND)?;
             if dto.id != id.get() || dto.id == 0 {
                 return Err(CanonicalError::Invalid(format!(
@@ -1557,9 +1645,10 @@ impl CanonicalLibrary {
             }
             if let Some(image) = &dto.image {
                 validate_asset_name(image, &file, "artist image")?;
-                reject_symlink_escape(
+                reject_symlink_escape_cached(
                     &root,
                     &RelPath::from_utf8(&format!("{}/{}", rel.display_lossy(), image))?,
+                    &mut symlink_cache,
                 )?;
             }
             artists.insert(
@@ -1574,21 +1663,28 @@ impl CanonicalLibrary {
             );
         }
 
+        let album_jobs = album_paths
+            .values()
+            .map(|rel| {
+                Ok::<_, CanonicalError>((
+                    safe_join(&root, rel)?.join("album.flux"),
+                    format!("{}.flux", rel.display_lossy()),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let album_dtos: Vec<AlbumEntityDto> = read_json_many(album_jobs)?;
         let mut albums = BTreeMap::new();
         let mut album_track_membership: HashMap<TrackId, AlbumId> = HashMap::new();
-        for (id, rel) in &album_paths {
-            let owner = catalog
-                .albums
-                .iter()
-                .find(|entry| entry.id == id.get())
-                .map(|entry| ArtistId::new(entry.artist_id))
+        for ((id, rel), dto) in album_paths.iter().zip(album_dtos) {
+            let owner = album_owners
+                .get(&id.get())
+                .copied()
                 .ok_or_else(|| CanonicalError::Invalid("missing album descriptor".to_owned()))?;
             let participant_ids = album_participants_by_id
                 .get(id)
                 .cloned()
                 .ok_or_else(|| CanonicalError::Invalid("missing album participants".to_owned()))?;
             let file = format!("{}.flux", rel.display_lossy());
-            let dto: AlbumEntityDto = read_json(&safe_join(&root, rel)?.join("album.flux"), &file)?;
             check_header(dto.schema_version, &dto.kind, &file, ALBUM_KIND)?;
             if dto.id != id.get() || dto.owner_artist_id != owner.get() {
                 return Err(CanonicalError::Invalid(format!(
@@ -1612,9 +1708,10 @@ impl CanonicalLibrary {
                 )));
             }
             if let Some(cover) = &dto.cover {
-                reject_symlink_escape(
+                reject_symlink_escape_cached(
                     &root,
                     &RelPath::from_utf8(&format!("{}/{}", rel.display_lossy(), cover))?,
+                    &mut symlink_cache,
                 )?;
             }
             let mut order = Vec::with_capacity(dto.track_order.len());
@@ -1647,14 +1744,28 @@ impl CanonicalLibrary {
             );
         }
 
+        let track_jobs = catalog
+            .tracks
+            .iter()
+            .map(|descriptor| {
+                let id = TrackId::new(descriptor.id);
+                let rel = track_records.get(&id).ok_or_else(|| {
+                    CanonicalError::Invalid("missing track record path".to_owned())
+                })?;
+                Ok::<_, CanonicalError>((
+                    safe_join(&root, rel)?,
+                    format!("{}.flux", rel.display_lossy()),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let track_dtos: Vec<TrackEntityDto> = read_json_many(track_jobs)?;
         let mut tracks = BTreeMap::new();
-        for descriptor in &catalog.tracks {
+        for (descriptor, dto) in catalog.tracks.iter().zip(track_dtos) {
             let id = TrackId::new(descriptor.id);
             let rel = track_records
                 .get(&id)
                 .ok_or_else(|| CanonicalError::Invalid("missing track record path".to_owned()))?;
             let file = format!("{}.flux", rel.display_lossy());
-            let dto: TrackEntityDto = read_json(&safe_join(&root, rel)?, &file)?;
             check_header(dto.schema_version, &dto.kind, &file, TRACK_KIND)?;
             if dto.id != id.get() {
                 return Err(CanonicalError::Invalid(format!(
@@ -1684,9 +1795,7 @@ impl CanonicalLibrary {
                         "track {id} owner is not the album owner"
                     )));
                 }
-                if album_track_membership.get(&id) != Some(&album_id)
-                    || !album.track_order.contains(&id)
-                {
+                if album_track_membership.get(&id) != Some(&album_id) {
                     return Err(CanonicalError::Invalid(format!(
                         "track {id} is not consistently listed in album {album_id}"
                     )));
@@ -1739,7 +1848,7 @@ impl CanonicalLibrary {
                         "missing track record path".to_owned(),
                     ));
                 };
-                reject_symlink_escape(
+                reject_symlink_escape_cached(
                     &root,
                     &RelPath::from_utf8(&format!(
                         "{}/{}",
@@ -1749,13 +1858,15 @@ impl CanonicalLibrary {
                             .map_or("", |(dir, _)| dir),
                         lyrics
                     ))?,
+                    &mut symlink_cache,
                 )?;
             }
             if let Some(artwork) = &dto.artwork {
                 validate_asset_name(artwork, &file, "track artwork")?;
-                reject_symlink_escape(
+                reject_symlink_escape_cached(
                     &root,
                     &RelPath::from_utf8(&format!("{TRACK_ARTWORK_DIR_NAME}/{artwork}"))?,
+                    &mut symlink_cache,
                 )?;
             }
             tracks.insert(
@@ -1792,10 +1903,19 @@ impl CanonicalLibrary {
             ));
         }
 
+        let playlist_jobs = playlist_paths
+            .values()
+            .map(|rel| {
+                Ok::<_, CanonicalError>((
+                    safe_join(&root, rel)?,
+                    format!("{}.flux", rel.display_lossy()),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let playlist_dtos: Vec<PlaylistEntityDto> = read_json_many(playlist_jobs)?;
         let mut playlists = BTreeMap::new();
-        for (id, rel) in &playlist_paths {
+        for ((id, rel), dto) in playlist_paths.iter().zip(playlist_dtos) {
             let file = format!("{}.flux", rel.display_lossy());
-            let dto: PlaylistEntityDto = read_json(&safe_join(&root, rel)?, &file)?;
             check_header(dto.schema_version, &dto.kind, &file, PLAYLIST_KIND)?;
             if dto.id != id.get() {
                 return Err(CanonicalError::Invalid(format!(
@@ -1873,10 +1993,10 @@ impl CanonicalLibrary {
             .chain(track_records.values())
             .chain(playlist_paths.values())
         {
-            reject_symlink_escape(&root, rel)?;
+            reject_symlink_escape_cached(&root, rel, &mut symlink_cache)?;
         }
         for audio in track_paths.values() {
-            reject_symlink_escape(&root, audio)?;
+            reject_symlink_escape_cached(&root, audio, &mut symlink_cache)?;
         }
 
         Ok(Self {
@@ -2183,22 +2303,139 @@ fn live_catalogue_resource_paths(
     Ok(referenced)
 }
 
+/// Checks whether `target` is referenced by the live catalogue. It inspects
+/// only the entity that could own the candidate path (for example one album
+/// record for a cover file) instead of reparsing every entity file, while
+/// falling back to the complete resource set for unfamiliar path shapes.
+fn live_catalogue_references_path(
+    root: &Path,
+    catalog: &CatalogDto,
+    target: &RelPath,
+) -> Result<bool, CanonicalError> {
+    let text = target.display_lossy();
+    if text == catalog.ratings_path
+        || catalog
+            .playlists
+            .iter()
+            .any(|playlist| playlist.path == text)
+    {
+        return Ok(true);
+    }
+    if catalog
+        .tracks
+        .iter()
+        .any(|track| track.audio_path == text || track.record_path == text)
+    {
+        return Ok(true);
+    }
+    let Some((dir, name)) = text.rsplit_once('/') else {
+        return Ok(live_catalogue_resource_paths(root, catalog)?.contains(&text));
+    };
+    if let Some(artist) = catalog.artists.iter().find(|artist| artist.path == dir) {
+        if name == "artist.flux" {
+            return Ok(true);
+        }
+        if dir.starts_with(&format!("{ARTISTS_DIR_NAME}/")) && !dir.contains("/albums/") {
+            let base = canonical_rel_path(&artist.path, "artist")?;
+            let dto: ArtistEntityDto =
+                read_json(&safe_join(root, &base)?.join("artist.flux"), "artist.flux")?;
+            return Ok(dto.image.as_deref() == Some(name));
+        }
+    }
+    if let Some(album) = catalog.albums.iter().find(|album| album.path == dir) {
+        if name == "album.flux" {
+            return Ok(true);
+        }
+        if !dir.contains("/tracks/") {
+            let base = canonical_rel_path(&album.path, "album")?;
+            let dto: AlbumEntityDto =
+                read_json(&safe_join(root, &base)?.join("album.flux"), "album.flux")?;
+            return Ok(dto.cover.as_deref() == Some(name));
+        }
+    }
+    if text.starts_with(&format!("{TRACK_ARTWORK_DIR_NAME}/")) {
+        // Managed overrides use `track_<id>.<ext>`. An unfamiliar name falls
+        // back to the complete scan so arbitrary migrated asset names remain
+        // protected.
+        if let Some(stem) = Path::new(name)
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .and_then(|value| value.strip_prefix("track_"))
+            && let Ok(raw_id) = stem.parse::<u64>()
+            && let Some(descriptor) = catalog.tracks.iter().find(|track| track.id == raw_id)
+        {
+            let rel = canonical_rel_path(&descriptor.record_path, "track record")?;
+            let dto: TrackEntityDto = read_json(&safe_join(root, &rel)?, "track record")?;
+            return Ok(dto.artwork.as_deref() == Some(name));
+        }
+        return Ok(live_catalogue_resource_paths(root, catalog)?.contains(&text));
+    }
+    // Track lyrics live beside a track record named `track_<id>.flux`; derive
+    // the sibling record from the candidate stem and read only that record.
+    if let Some(stem) = Path::new(name).file_stem().and_then(|value| value.to_str())
+        && let Some(id_text) = stem.strip_prefix("track_")
+        && let Ok(raw_id) = id_text.parse::<u64>()
+    {
+        let record_path = format!("{dir}/{stem}.flux");
+        if let Some(descriptor) = catalog
+            .tracks
+            .iter()
+            .find(|track| track.id == raw_id && track.record_path == record_path)
+        {
+            let rel = canonical_rel_path(&descriptor.record_path, "track record")?;
+            let dto: TrackEntityDto = read_json(&safe_join(root, &rel)?, "track record")?;
+            return Ok(dto.lyrics.as_deref() == Some(name));
+        }
+    }
+    if dir == PLAYLISTS_DIR_NAME || dir.ends_with("/tracks") || dir.ends_with("/standalone") {
+        // Playlist paths were checked against the catalogue above; every live
+        // audio/record/lyrics reference in a track container was checked too.
+        // Remaining files (for example obsolete replacement audio) are not
+        // referenced by any entity.
+        return Ok(false);
+    }
+    if dir.starts_with(ARTISTS_DIR_NAME) || dir.starts_with(TRACK_ARTWORK_DIR_NAME) {
+        // A stale album/artist directory path that the catalogue no longer
+        // references cannot be owned by a live entity. Still verify the full
+        // set for any path shape not matched above.
+        if dir.contains("/albums/album_") || dir.starts_with(&format!("{ARTISTS_DIR_NAME}/artist_"))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(live_catalogue_resource_paths(root, catalog)?.contains(&text))
+}
+
 fn cleanup_one_path(
     root: &Path,
     journal: &JournalDto,
     target: &RelPath,
 ) -> Result<(), CanonicalError> {
+    cleanup_one_path_with_catalog(root, journal, target, None)
+}
+
+fn cleanup_one_path_with_catalog(
+    root: &Path,
+    journal: &JournalDto,
+    target: &RelPath,
+    published_catalog: Option<&CatalogDto>,
+) -> Result<(), CanonicalError> {
     #[cfg(test)]
     if std::env::var_os("FLUX_TEST_ABORT_RECOVERY").is_some() {
         std::process::abort();
     }
-    // Never remove a path that any live catalogue resource references.
+    // Never remove a path that any live catalogue resource references. The
+    // normal commit path passes the catalogue it just published so cleanup
+    // does not parse the full catalogue again for every removed file.
     let catalog_path = root.join(CATALOG_FILE_NAME);
-    if catalog_path.exists() {
-        let catalog: CatalogDto = read_json(&catalog_path, CATALOG_FILE_NAME)?;
+    let loaded_catalog = if published_catalog.is_none() && catalog_path.exists() {
+        Some(read_json::<CatalogDto>(&catalog_path, CATALOG_FILE_NAME)?)
+    } else {
+        None
+    };
+    if let Some(catalog) = published_catalog.or(loaded_catalog.as_ref()) {
         let text = target.display_lossy();
-        let referenced = live_catalogue_resource_paths(root, &catalog)?;
-        if referenced.contains(&text) {
+        if live_catalogue_references_path(root, catalog, target)? {
             return Err(CanonicalError::Transaction {
                 file: journal.transaction_id.clone(),
                 message: format!(
@@ -2760,8 +2997,12 @@ impl CanonicalLibrary {
         };
         let mut writes = Vec::new();
         push_entity_write(&mut writes, &rel, "album.flux", &dto)?;
+        let title = dto.title;
         self.commit_writes(None, writes)?;
-        self.reopen_after()?;
+        if let Some(album) = self.albums.get_mut(&id) {
+            album.title = title;
+            album.release_type = release_type;
+        }
         Ok(())
     }
 
@@ -2798,7 +3039,9 @@ impl CanonicalLibrary {
             ))?);
         }
         self.commit_writes_with_cleanup(Some(catalog), Vec::new(), cleanup)?;
-        self.reopen_after()?;
+        self.albums.remove(&id);
+        self.album_paths.remove(&id);
+        self.catalog.albums.retain(|entry| entry.id != id.get());
         Ok(())
     }
 
@@ -2838,7 +3081,9 @@ impl CanonicalLibrary {
             cover
         ))?];
         self.commit_writes_with_cleanup(None, writes, cleanup)?;
-        self.reopen_after()?;
+        if let Some(album) = self.albums.get_mut(&album_id) {
+            album.cover = None;
+        }
         Ok(())
     }
 
@@ -2890,7 +3135,9 @@ impl CanonicalLibrary {
         let mut writes = Vec::new();
         push_entity_write(&mut writes, &rel, "album.flux", &dto)?;
         self.commit_writes(None, writes)?;
-        self.reopen_after()?;
+        if let Some(album) = self.albums.get_mut(&album_id) {
+            album.track_order = order;
+        }
         Ok(())
     }
 
@@ -3532,11 +3779,10 @@ impl CanonicalLibrary {
                 write_atomic(&self.root.join(BACKUPS_DIR_NAME).join(backup_name), &prior)?;
                 write_atomic(&self.root.join(CATALOG_BACKUP_FILE_NAME), &prior)?;
             }
-            let bytes =
-                serde_json::to_vec_pretty(&catalog).map_err(|err| CanonicalError::Malformed {
-                    file: CATALOG_FILE_NAME.to_owned(),
-                    message: err.to_string(),
-                })?;
+            let bytes = serde_json::to_vec(&catalog).map_err(|err| CanonicalError::Malformed {
+                file: CATALOG_FILE_NAME.to_owned(),
+                message: err.to_string(),
+            })?;
             write_atomic(&catalog_path, &bytes)?;
             self.maybe_fail(TransactionFailPoint::AfterCatalogPublish)?;
             journal.state = JournalState::Committed;
@@ -3554,7 +3800,8 @@ impl CanonicalLibrary {
                 {
                     self.maybe_fail(TransactionFailPoint::DuringLyricsCleanup)?;
                 }
-                if let Err(error) = cleanup_one_path(&self.root, &journal, target)
+                if let Err(error) =
+                    cleanup_one_path_with_catalog(&self.root, &journal, target, Some(&catalog))
                     && cleanup_error.is_none()
                 {
                     cleanup_error = Some(error);
@@ -3572,6 +3819,22 @@ impl CanonicalLibrary {
 
         match result {
             Ok(()) => {
+                // Keep the in-memory catalogue header in step with the
+                // committed file. Callers that changed entity fields update
+                // their own in-memory maps and can skip a full-library reopen.
+                let previous_generation = self.catalog.generation;
+                let previous_transaction = self.catalog.transaction_id.clone();
+                self.catalog.generation = next_generation;
+                self.catalog.transaction_id = Some(transaction_id);
+                // A full reopen used to revalidate the ratings file after every
+                // metadata commit. Preserve that external-corruption check
+                // without rereading every entity file; the touched entity was
+                // already written and verified by this transaction.
+                if let Err(error) = self.recheck_ratings_file() {
+                    self.catalog.generation = previous_generation;
+                    self.catalog.transaction_id = previous_transaction;
+                    return Err(error);
+                }
                 let _ = fs::remove_dir_all(&txn_dir);
                 let _ = sync_directory(&self.root.join(TRANSACTIONS_DIR_NAME));
                 let _ = self.prune_catalogue_backups();
@@ -3610,6 +3873,43 @@ impl CanonicalLibrary {
             reopened.last_cleanup_warning = previous_warning;
         }
         *self = reopened;
+        Ok(())
+    }
+
+    fn recheck_ratings_file(&self) -> Result<(), CanonicalError> {
+        let ratings_path = canonical_rel_path(&self.catalog.ratings_path, RATINGS_FILE_NAME)?;
+        if ratings_path != RelPath::from_utf8(RATINGS_FILE_NAME)? {
+            return Err(CanonicalError::Invalid(
+                "ratings_path must be ratings.flux".to_owned(),
+            ));
+        }
+        let ratings_dto: RatingsDto =
+            read_json(&self.root.join(RATINGS_FILE_NAME), RATINGS_FILE_NAME)?;
+        check_header(
+            ratings_dto.schema_version,
+            &ratings_dto.kind,
+            RATINGS_FILE_NAME,
+            RATINGS_KIND,
+        )?;
+        let mut seen = HashSet::with_capacity(ratings_dto.entries.len());
+        for entry in ratings_dto.entries {
+            let track = TrackId::new(entry.track_id);
+            if !self.tracks.contains_key(&track) {
+                return Err(CanonicalError::Invalid(format!(
+                    "ratings file references missing track {track}"
+                )));
+            }
+            if entry.rating.is_some_and(|rating| rating > 5) {
+                return Err(CanonicalError::Invalid(format!(
+                    "track {track} has a rating above 5"
+                )));
+            }
+            if !seen.insert(track) {
+                return Err(CanonicalError::Invalid(format!(
+                    "track {track} has duplicate ratings"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -3654,8 +3954,24 @@ impl CanonicalLibrary {
         });
         let mut writes = Vec::new();
         push_entity_write(&mut writes, &rel, "artist.flux", &file)?;
+        let next_artist_id = catalog.next_artist_id;
         self.commit_writes(Some(catalog), writes)?;
-        self.reopen_after()?;
+        self.catalog.next_artist_id = next_artist_id;
+        self.catalog.artists.push(CatalogArtistDto {
+            id: id.get(),
+            path: rel.display_lossy(),
+        });
+        self.artist_paths.insert(id, rel);
+        self.artists.insert(
+            id,
+            CanonicalArtist {
+                id,
+                name: file.name,
+                aliases: file.aliases,
+                description: file.description,
+                image: file.image,
+            },
+        );
         Ok(id)
     }
 
@@ -3689,8 +4005,11 @@ impl CanonicalLibrary {
             .ok_or_else(|| CanonicalError::Invalid("missing artist path".to_owned()))?;
         let mut writes = Vec::new();
         push_entity_write(&mut writes, &rel, "artist.flux", &dto)?;
+        let name = dto.name;
         self.commit_writes(None, writes)?;
-        self.reopen_after()?;
+        if let Some(artist) = self.artists.get_mut(&id) {
+            artist.name = name;
+        }
         Ok(())
     }
 
@@ -3744,7 +4063,11 @@ impl CanonicalLibrary {
         let mut writes = Vec::new();
         push_entity_write(&mut writes, &rel, "artist.flux", &dto)?;
         self.commit_writes(None, writes)?;
-        self.reopen_after()?;
+        if let Some(artist) = self.artists.get_mut(&id) {
+            artist.name = dto.name;
+            artist.aliases = dto.aliases;
+            artist.description = dto.description;
+        }
         Ok(())
     }
 
@@ -3808,7 +4131,9 @@ impl CanonicalLibrary {
             ))?);
         }
         self.commit_writes_with_cleanup(None, writes, cleanup)?;
-        self.reopen_after()?;
+        if let Some(artist) = self.artists.get_mut(&id) {
+            artist.image = Some(image_name);
+        }
         Ok(())
     }
 
@@ -3844,7 +4169,9 @@ impl CanonicalLibrary {
             old
         ))?];
         self.commit_writes_with_cleanup(None, writes, cleanup)?;
-        self.reopen_after()?;
+        if let Some(artist) = self.artists.get_mut(&id) {
+            artist.image = None;
+        }
         Ok(())
     }
 
@@ -3907,8 +4234,29 @@ impl CanonicalLibrary {
         });
         let mut writes = Vec::new();
         push_entity_write(&mut writes, &rel, "album.flux", &dto)?;
+        let next_album_id = catalog.next_album_id;
+        let participant_values = participants.clone();
         self.commit_writes(Some(catalog), writes)?;
-        self.reopen_after()?;
+        self.catalog.next_album_id = next_album_id;
+        self.catalog.albums.push(CatalogAlbumDto {
+            id: id.get(),
+            artist_id: owner.get(),
+            path: rel.display_lossy(),
+            participant_artist_ids: Some(participants.iter().map(|artist| artist.get()).collect()),
+        });
+        self.album_paths.insert(id, rel);
+        self.albums.insert(
+            id,
+            CanonicalAlbum {
+                id,
+                owner_artist_id: owner,
+                participant_artist_ids: participant_values,
+                title: dto.title,
+                release_type: dto.release_type,
+                cover: dto.cover,
+                track_order: Vec::new(),
+            },
+        );
         Ok(id)
     }
 
@@ -3957,7 +4305,19 @@ impl CanonicalLibrary {
         entry.participant_artist_ids =
             Some(participants.iter().map(|artist| artist.get()).collect());
         self.commit_writes(Some(catalog), Vec::new())?;
-        self.reopen_after()?;
+        let participant_values = participants.clone();
+        if let Some(entry) = self
+            .catalog
+            .albums
+            .iter_mut()
+            .find(|entry| entry.id == album_id.get())
+        {
+            entry.participant_artist_ids =
+                Some(participants.iter().map(|artist| artist.get()).collect());
+        }
+        if let Some(album) = self.albums.get_mut(&album_id) {
+            album.participant_artist_ids = participant_values;
+        }
         Ok(())
     }
 
@@ -5804,7 +6164,17 @@ impl CanonicalLibrary {
         let mut writes = Vec::new();
         push_file_write(&mut writes, &rel, &dto)?;
         self.commit_writes(None, writes)?;
-        self.reopen_after()?;
+        if let Some(stored) = self.tracks.get_mut(&id) {
+            stored.title = dto.title;
+            stored.credited_artist_ids = dto
+                .credited_artist_ids
+                .into_iter()
+                .map(ArtistId::new)
+                .collect();
+            stored.track_number = dto.track_number;
+            stored.disc_number = dto.disc_number;
+            stored.duration_ms = dto.duration_ms;
+        }
         Ok(())
     }
 
@@ -5876,7 +6246,9 @@ impl CanonicalLibrary {
             ))?);
         }
         self.commit_writes_with_cleanup(None, writes, cleanup)?;
-        self.reopen_after()?;
+        if let Some(album) = self.albums.get_mut(&album_id) {
+            album.cover = Some(cover_name);
+        }
         Ok(())
     }
 
@@ -5944,7 +6316,9 @@ impl CanonicalLibrary {
             ))?);
         }
         self.commit_writes_with_cleanup(None, writes, cleanup)?;
-        self.reopen_after()?;
+        if let Some(stored) = self.tracks.get_mut(&id) {
+            stored.artwork = Some(artwork_name);
+        }
         Ok(())
     }
 
@@ -5989,7 +6363,9 @@ impl CanonicalLibrary {
             "{TRACK_ARTWORK_DIR_NAME}/{old}"
         ))?];
         self.commit_writes_with_cleanup(None, writes, cleanup)?;
-        self.reopen_after()?;
+        if let Some(stored) = self.tracks.get_mut(&id) {
+            stored.artwork = None;
+        }
         Ok(())
     }
 
@@ -6008,6 +6384,7 @@ impl CanonicalLibrary {
             .cloned()
             .ok_or_else(|| CanonicalError::Invalid("missing track record".to_owned()))?;
         let lyrics_name = lyrics.map(|_| format!("track_{:06}.lrc", id.get()));
+        let stored_lyrics_name = lyrics_name.clone();
         let dto = TrackEntityDto {
             schema_version: CANONICAL_SCHEMA_VERSION,
             kind: TRACK_KIND.to_owned(),
@@ -6061,7 +6438,9 @@ impl CanonicalLibrary {
         }
         let catalog = self.catalog.clone();
         self.commit_writes_with_cleanup(Some(catalog), writes, cleanup)?;
-        self.reopen_after()?;
+        if let Some(stored) = self.tracks.get_mut(&id) {
+            stored.lyrics = stored_lyrics_name;
+        }
         Ok(())
     }
 
@@ -6096,7 +6475,8 @@ impl CanonicalLibrary {
             track_ids: track_ids.iter().map(|track| track.get()).collect(),
         };
         let mut catalog = self.catalog.clone();
-        if !catalog.playlists.iter().any(|entry| entry.id == id.get()) {
+        let is_new = !catalog.playlists.iter().any(|entry| entry.id == id.get());
+        if is_new {
             if id.get() != catalog.next_playlist_id {
                 return Err(CanonicalError::Invalid(
                     "new playlist ID does not match the counter".to_owned(),
@@ -6108,10 +6488,30 @@ impl CanonicalLibrary {
                 path: rel.display_lossy(),
             });
         }
+        let next_playlist_id = catalog.next_playlist_id;
         let mut writes = Vec::new();
         push_file_write(&mut writes, &rel, &dto)?;
         self.commit_writes(Some(catalog), writes)?;
-        self.reopen_after()?;
+        let mut track_values = Vec::with_capacity(dto.track_ids.len());
+        for raw in &dto.track_ids {
+            track_values.push(TrackId::new(*raw));
+        }
+        if is_new {
+            self.catalog.next_playlist_id = next_playlist_id;
+            self.catalog.playlists.push(CatalogPlaylistDto {
+                id: id.get(),
+                path: rel.display_lossy(),
+            });
+            self.playlist_paths.insert(id, rel);
+        }
+        self.playlists.insert(
+            id,
+            CanonicalPlaylist {
+                id,
+                name: dto.name,
+                track_ids: track_values,
+            },
+        );
         Ok(id)
     }
 
@@ -6132,7 +6532,9 @@ impl CanonicalLibrary {
         let mut catalog = self.catalog.clone();
         catalog.playlists.retain(|entry| entry.id != id.get());
         self.commit_writes_with_cleanup(Some(catalog), Vec::new(), vec![path])?;
-        self.reopen_after()?;
+        self.playlists.remove(&id);
+        self.playlist_paths.remove(&id);
+        self.catalog.playlists.retain(|entry| entry.id != id.get());
         Ok(())
     }
 
@@ -6177,7 +6579,7 @@ impl CanonicalLibrary {
             kind: RATINGS_KIND.to_owned(),
             entries,
         };
-        let bytes = serde_json::to_vec_pretty(&dto).map_err(|err| CanonicalError::Malformed {
+        let bytes = serde_json::to_vec(&dto).map_err(|err| CanonicalError::Malformed {
             file: RATINGS_FILE_NAME.to_owned(),
             message: err.to_string(),
         })?;
@@ -6189,7 +6591,6 @@ impl CanonicalLibrary {
         }];
         self.commit_writes(None, writes)?;
         self.ratings.insert(id, TrackRating { rating, favorite });
-        self.reload_catalog_only()?;
         Ok(())
     }
 
@@ -6239,7 +6640,7 @@ impl CanonicalLibrary {
             kind: RATINGS_KIND.to_owned(),
             entries,
         };
-        let bytes = serde_json::to_vec_pretty(&dto).map_err(|err| CanonicalError::Malformed {
+        let bytes = serde_json::to_vec(&dto).map_err(|err| CanonicalError::Malformed {
             file: RATINGS_FILE_NAME.to_owned(),
             message: err.to_string(),
         })?;
@@ -6252,13 +6653,6 @@ impl CanonicalLibrary {
         let catalog = self.catalog.clone();
         self.commit_writes(Some(catalog), writes)?;
         self.ratings = ratings;
-        self.reload_catalog_only()?;
-        Ok(())
-    }
-
-    fn reload_catalog_only(&mut self) -> Result<(), CanonicalError> {
-        let catalog: CatalogDto = read_json(&self.root.join(CATALOG_FILE_NAME), CATALOG_FILE_NAME)?;
-        self.catalog = catalog;
         Ok(())
     }
 
@@ -6365,9 +6759,17 @@ impl CanonicalLibrary {
         // Validate all entity records, paths, references and counters before
         // creating a transaction. The current generation is replaced only by
         // the atomic catalogue commit below.
-        Self::load(self.root.clone(), self.manifest.clone(), restored.clone())?;
+        let mut validated = Self::load(self.root.clone(), self.manifest.clone(), restored.clone())?;
         self.commit_writes(Some(restored), Vec::new())?;
-        self.reopen_after()?;
+        // The validated snapshot is structurally identical to the reopened
+        // state; only the committed generation/transaction identity changed.
+        // Reusing it avoids a second full entity read while preserving the
+        // transaction as the sole publication point.
+        validated.catalog.generation = self.catalog.generation;
+        validated.catalog.transaction_id = self.catalog.transaction_id.clone();
+        validated.fail_scenario = self.fail_scenario;
+        validated.last_cleanup_warning = self.last_cleanup_warning.take();
+        *self = validated;
         Ok(())
     }
 
@@ -6406,6 +6808,7 @@ fn push_file_write<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -6413,9 +6816,10 @@ mod tests {
 
     use super::{
         AlbumId, BACKUPS_DIR_NAME, CANONICAL_BACKUP_RETENTION, CANONICAL_SCHEMA_VERSION,
-        CATALOG_BACKUP_FILE_NAME, CATALOG_FILE_NAME, CanonicalError, CanonicalImportAlbumRef,
-        CanonicalImportArtistRef, CanonicalImportTrackRequest, CanonicalImportedTrack,
-        CanonicalLibrary, ContentFingerprint, RATINGS_FILE_NAME, ReleaseType,
+        CATALOG_BACKUP_FILE_NAME, CATALOG_FILE_NAME, CanonicalAlbum, CanonicalArtist,
+        CanonicalError, CanonicalImportAlbumRef, CanonicalImportArtistRef,
+        CanonicalImportTrackRequest, CanonicalImportedTrack, CanonicalLibrary, CanonicalSeed,
+        CanonicalSeedTrack, CanonicalTrack, ContentFingerprint, RATINGS_FILE_NAME, ReleaseType,
         TRANSACTIONS_DIR_NAME, TrackRating, TransactionFailPoint, TransactionFailure,
         catalog_backup_file_name,
     };
@@ -7018,6 +7422,164 @@ mod tests {
                 favorite: true
             })
         );
+    }
+
+    #[test]
+    fn incremental_mutations_match_reopened_canonical_state() {
+        let (_dir, root, mut library, artist, album, track) =
+            metadata_fixture("incremental-state-parity");
+        library.set_rating(track, Some(4), true).expect("rating");
+        library
+            .update_artist_metadata(
+                artist,
+                "Artist Incremental",
+                Some("Description".to_owned()),
+                vec!["Alias".to_owned()],
+            )
+            .expect("artist metadata");
+        library
+            .update_album_metadata(album, "Album Incremental", ReleaseType::Ep)
+            .expect("album metadata");
+        library
+            .set_album_participants(album, &[artist])
+            .expect("album participants");
+        library
+            .update_track_metadata(
+                track,
+                "Track Incremental",
+                vec![artist],
+                Some(2),
+                Some(1),
+                Some(99_000),
+            )
+            .expect("track metadata");
+        library
+            .set_lyrics(track, Some("[00:01.00]Incremental line"))
+            .expect("lyrics");
+        let playlist = library
+            .set_playlist(None, "Incremental Playlist", vec![track])
+            .expect("playlist create");
+        library
+            .set_playlist(Some(playlist), "Incremental Playlist Edited", vec![track])
+            .expect("playlist edit");
+        let ephemeral = library
+            .set_playlist(None, "Ephemeral", vec![track])
+            .expect("second playlist");
+        library.delete_playlist(ephemeral).expect("playlist delete");
+        let second_artist = library
+            .create_artist("Second Artist", Vec::new())
+            .expect("artist create");
+        let second_album = library
+            .create_album(second_artist, "Second Album", ReleaseType::Single)
+            .expect("album create");
+        assert_eq!(
+            library.track(track).and_then(|value| value.album_id),
+            Some(album)
+        );
+        assert_eq!(
+            library.rating(track),
+            Some(TrackRating {
+                rating: Some(4),
+                favorite: true
+            })
+        );
+        assert_eq!(
+            library.playlist(playlist).map(|value| value.name.as_str()),
+            Some("Incremental Playlist Edited")
+        );
+        assert!(library.album(second_album).is_some());
+
+        let reopened = CanonicalLibrary::open(&root).expect("reopen after incremental edits");
+        assert_eq!(library.artists, reopened.artists);
+        assert_eq!(library.albums, reopened.albums);
+        assert_eq!(library.tracks, reopened.tracks);
+        assert_eq!(library.playlists, reopened.playlists);
+        assert_eq!(library.ratings, reopened.ratings);
+        assert_eq!(library.track_paths, reopened.track_paths);
+        assert_eq!(library.track_records, reopened.track_records);
+        assert_eq!(library.artist_paths, reopened.artist_paths);
+        assert_eq!(library.album_paths, reopened.album_paths);
+        assert_eq!(library.playlist_paths, reopened.playlist_paths);
+        assert_eq!(
+            serde_json::to_value(&library.catalog).expect("memory catalog json"),
+            serde_json::to_value(&reopened.catalog).expect("disk catalog json")
+        );
+        assert_eq!(library.generation(), reopened.generation());
+        assert_eq!(
+            library.artist(second_artist).map(|a| a.name.as_str()),
+            Some("Second Artist")
+        );
+    }
+
+    #[test]
+    fn parallel_entity_open_fails_closed_on_a_corrupt_record_and_clean_open_succeeds() {
+        let dir = TempDir::new("parallel-open");
+        let root = dir.path().join("FluxLibrary");
+        let source = dir.write("source/shared.wav", b"opaque shared source bytes");
+        let artist = CanonicalArtist {
+            id: ArtistId::new(1),
+            name: "Bulk Artist".to_owned(),
+            aliases: Vec::new(),
+            description: None,
+            image: None,
+        };
+        let album = CanonicalAlbum {
+            id: AlbumId::new(1),
+            owner_artist_id: ArtistId::new(1),
+            participant_artist_ids: vec![ArtistId::new(1)],
+            title: "Bulk Album".to_owned(),
+            release_type: ReleaseType::Album,
+            cover: None,
+            track_order: (1..=70).map(TrackId::new).collect(),
+        };
+        let tracks = (1..=70)
+            .map(|id| CanonicalSeedTrack {
+                track: CanonicalTrack {
+                    id: TrackId::new(id),
+                    title: format!("Bulk Track {id}"),
+                    credited_artist_ids: vec![ArtistId::new(1)],
+                    owner_artist_id: ArtistId::new(1),
+                    album_id: Some(AlbumId::new(1)),
+                    track_number: Some(id as u32),
+                    disc_number: Some(1),
+                    duration_ms: Some(100_000),
+                    lyrics: None,
+                    artwork: None,
+                    fingerprint: None,
+                    created_unix_ms: 0,
+                },
+                source_audio: source.clone(),
+                extension: "wav".to_owned(),
+                lyrics_text: None,
+            })
+            .collect();
+        let seed = CanonicalSeed {
+            artists: vec![artist],
+            albums: vec![album],
+            tracks,
+            playlists: Vec::new(),
+            ratings: BTreeMap::new(),
+            covers: BTreeMap::new(),
+            next_track_id: None,
+            next_artist_id: None,
+            next_album_id: None,
+            next_playlist_id: None,
+        };
+        let created = CanonicalLibrary::create_from_seed(&root, &seed).expect("seed library");
+        assert_eq!(created.tracks().count(), 70);
+        drop(created);
+        let clean = CanonicalLibrary::open(&root).expect("parallel clean open");
+        assert_eq!(clean.tracks().count(), 70);
+        drop(clean);
+        let record =
+            root.join("artists/artist_000001/albums/album_000001/tracks/track_000040.flux");
+        fs::write(&record, b"{not valid json").expect("corrupt record");
+        let error = CanonicalLibrary::open(&root).expect_err("corrupt record must fail");
+        assert!(
+            error.to_string().contains("track_000040.flux"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(fs::read(&record).expect("preserved"), b"{not valid json");
     }
 
     #[test]

@@ -1452,6 +1452,10 @@ struct Segment {
     /// Records in strictly ascending `TrackId` order.
     records: Vec<StoredTrack>,
     estimated_bytes: usize,
+    /// Set when a record mutation may have changed the serialized size.
+    /// Re-estimation is deferred until placement/repack needs it instead of
+    /// serializing the whole segment on every field update.
+    estimate_dirty: bool,
     dirty: bool,
 }
 
@@ -1462,6 +1466,7 @@ impl Segment {
             generation: 0,
             records: Vec::new(),
             estimated_bytes: SEGMENT_OVERHEAD_BYTES,
+            estimate_dirty: false,
             dirty: true,
         }
     }
@@ -1469,6 +1474,7 @@ impl Segment {
     fn refresh_estimate(&mut self) {
         self.estimated_bytes =
             SEGMENT_OVERHEAD_BYTES + self.records.iter().map(record_estimate).sum::<usize>();
+        self.estimate_dirty = false;
     }
 
     fn fits(&self, additional_bytes: usize) -> bool {
@@ -2426,6 +2432,11 @@ impl PortableStore {
     /// under both caps, else a fresh logical segment. A record larger
     /// than the byte cap always fits an empty segment (alone).
     fn placement_segment(&mut self, estimate: usize) -> usize {
+        if let Some(last) = self.segments.last_mut()
+            && last.estimate_dirty
+        {
+            last.refresh_estimate();
+        }
         if let Some(last) = self.segments.last()
             && last.fits(estimate)
         {
@@ -2446,7 +2457,7 @@ impl PortableStore {
             return Ok(false);
         };
         let removed = self.segments[seg].records.remove(rec);
-        self.segments[seg].refresh_estimate();
+        self.segments[seg].estimate_dirty = true;
         self.segments[seg].dirty = true;
         self.track_segment.remove(&id);
         self.path_index
@@ -2463,7 +2474,7 @@ impl PortableStore {
 
     fn touch_segment(&mut self, id: TrackId) {
         if let Some((seg, _)) = self.locate(id) {
-            self.segments[seg].refresh_estimate();
+            self.segments[seg].estimate_dirty = true;
             self.segments[seg].dirty = true;
         }
     }
@@ -3097,6 +3108,7 @@ fn load_generation(
             generation: descriptor.generation,
             records,
             estimated_bytes: 0,
+            estimate_dirty: true,
             dirty: false,
         };
         segment.refresh_estimate();
@@ -3894,7 +3906,11 @@ pub fn reconcile_portable_store(
             .iter()
             .map(|(_, path, _, _)| path_key(path, policy))
             .collect();
-        let mut unowned: Vec<(RelPath, FileFingerprint)> = Vec::new();
+        // Index unowned files once by (size, mtime, extension). Previously
+        // every missing record rescanned every unowned file and recomputed
+        // the candidate extension key, making discovery quadratic in a
+        // relocated library.
+        let mut unowned: HashMap<(u64, u64, Option<String>), Vec<RelPath>> = HashMap::new();
         let walker = walkdir::WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
@@ -3927,30 +3943,25 @@ pub fn reconcile_portable_store(
                 modified_unix_ms: Some(modified_unix_ms),
             } = inspect_recorded_file(entry.path())
             {
-                unowned.push((
-                    relative,
-                    FileFingerprint {
-                        size_bytes,
-                        modified_unix_ms,
-                    },
-                ));
+                unowned
+                    .entry((size_bytes, modified_unix_ms, extension_key(&relative)))
+                    .or_default()
+                    .push(relative);
             }
         }
 
         for (id, recorded_path, fingerprint) in &missing_with_fingerprint {
-            let wanted_extension = extension_key(recorded_path);
-            let candidates: Vec<RelPath> = unowned
-                .iter()
-                .filter(|(candidate, candidate_fingerprint)| {
-                    candidate_fingerprint == fingerprint
-                        && extension_key(candidate) == wanted_extension
-                })
-                .map(|(candidate, _)| candidate.clone())
-                .collect();
-            if !candidates.is_empty() {
+            let key = (
+                fingerprint.size_bytes,
+                fingerprint.modified_unix_ms,
+                extension_key(recorded_path),
+            );
+            if let Some(candidates) = unowned.get(&key)
+                && !candidates.is_empty()
+            {
                 report.relink_candidates.push(RelinkCandidates {
                     id: *id,
-                    candidates,
+                    candidates: candidates.clone(),
                 });
             }
         }
