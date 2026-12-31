@@ -144,10 +144,11 @@ tests and remain manual validation work.
 
 ## Next backend roadmap
 
-1. **M37 reliability follow-up:** address the remaining P1 audit findings —
-   pre-journal canonical crash window, portable backup fallback classification,
-   same-root history write protection, bounded canonical backups, engine
-   recovery intent/output reinitialization, and cancellable long seeks.
+1. **M37 reliability follow-up (completed):** pre-journal canonical crash
+   window, portable backup fallback classification, same-root history write
+   protection, bounded canonical backups, engine recovery intent/output
+   reinitialization, and cancellable long seeks are addressed in
+   [`m37-backend-reliability.md`](m37-backend-reliability.md).
 2. **Import/UI consistency:** durable draft artwork provenance, shared
    baseline/preflight policy, TUI cache/event invalidation, uniform sidecar
    symlink policy and library identity in queue/history.

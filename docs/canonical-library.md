@@ -1387,7 +1387,18 @@ failure, not proactively. Engine diagnostics are per engine instance and reset
 when the failed engine is replaced; Controller status/last-error events retain
 the lifecycle outcome. Recovery restores the last delivered position, not the
 elapsed wall-clock time during the outage, and never claims gapless continuity
-across the disconnection.
+across the disconnection. Exhausting bounded automatic attempts does not turn a
+device failure into an explicit user Stop: Playing/Paused intent and the saved
+position remain until a successful explicit retry/output switch or an explicit
+stop changes them. `EngineHandle::reinitialize` provides the handle-level
+replacement path for already-held failed engines, preserving volume, crossfade
+and monotonic load sessions while stopping/joining the failed worker first.
+
+Long seek skips decode in bounded chunks with cancellation checked before every
+chunk. Stop, Load, replacement, a newer Seek, reinitialization, and shutdown
+advance the request/cancellation session so the worker abandons an obsolete
+skip without waiting for the full target. Generation and requested-session
+checks still prevent stale seek results or events from becoming authoritative.
 
 Resource bounds remain structural: at most one active decoder plus one prepared
 decoder; one bounded output ring (approximately two seconds); retained
@@ -1459,7 +1470,10 @@ stable entity identity but display current names; orphaned history TrackIds are
 ignored. No historical plays are fabricated. The history
 `entries` collection is required in the current schema; missing or wrong-typed
 collections are preserved as corruption and history writes are disabled for
-that session. Legacy version-1 files without the optional `kind` field remain
+that session. Same-root library reopen loads history afresh: if the candidate
+history is malformed/unreadable, outgoing final-save is suppressed before the
+fresh protected state is installed, so an earlier writable session cannot
+overwrite it. Legacy version-1 files without the optional `kind` field remain
 readable. History survives TrackId-preserving metadata edits, moves and audio
 replacement.
 
@@ -2101,19 +2115,25 @@ Ownership transfer uses the canonical batch journal. The persisted states are:
 `Planned` is the in-memory ownership plan and creates no persistent mutation.
 The **single authoritative commit point is `catalog.flux` containing the
 transaction ID**. Destination files existing alone never imply commitment.
-A malformed, truncated, unknown-version, missing or ambiguous journal stops open
-with a recovery-required error and preserves the transaction directory and
-valuable files.
+A malformed/truncated final journal, unknown version, or transaction ID/header
+mismatch stops open with a recovery-required error and preserves the transaction
+directory and valuable files. A directory with no final journal is different:
+because the journal is now written before backups, staging, or publication, a
+pre-journal directory contains only known setup artifacts (`backup-*` and
+possibly `journal.flux.tmp`) and no live target has changed. Recovery discards
+empty/known pre-journal directories deterministically; unknown files without a
+journal still fail closed and are preserved for inspection.
 
 ### Persistence sequence
 
-1. Create `transactions/<txn>/`, synchronize the transactions directory, back up
-   every replaced target, and synchronize the transaction directory. If setup
-   fails before a journal exists, remove only that newly created transaction
-   directory and report any cleanup failure together with the original error.
-   A partially or fully published journal is preserved as a recovery authority.
-2. Write `journal.flux` with `prepared`, using a synced temporary file, rename,
-   and parent-directory sync.
+1. Create `transactions/<txn>/`, synchronize the transactions directory, build
+   the prepared journal action list (targets and deterministic backup/staging
+   names), then write `journal.flux` with `prepared` using a synced temporary
+   file, rename, and parent-directory sync. If setup fails before journal
+   publication, remove only that private transaction directory; no staged or
+   published target exists yet.
+2. Back up every replaced target into the transaction directory, sync each
+   backup, and synchronize the transaction directory.
 3. Stage every byte payload and audio/lyrics copy inside the transaction
    directory, syncing each staged file. Verify expected content fingerprints.
 4. Write `verified`, then `publishing`.
@@ -2123,9 +2143,13 @@ valuable files.
 7. Write `committed`, `cleaning`, remove only journal-owned obsolete resources
    (checking the active catalogue never references them), write `completed`, then
    remove the transaction directory.
-8. On any error before catalogue publication, rollback restores backups and
-   deletes only transaction-created targets. On interruption, no rollback runs;
-   reopen follows the journal/catalogue decision above.
+8. On any error before catalogue publication, rollback restores backups through
+   synced sibling temp files and removes only transaction-created targets. The
+   transaction backup is retained until rollback fully succeeds, so a blocked
+   rollback is retryable without losing the old copy; a missing backup is
+   tolerated only in `prepared` (the pre-backup phase) and is otherwise a
+   recovery error. On interruption, no rollback runs; reopen follows the
+   journal/catalogue decision above.
 
 Staging inside `transactions/<txn>/` prevents partially copied resources from
 appearing as destination files. Cross-filesystem source copies are performed as
@@ -2147,13 +2171,40 @@ catalogue transaction ID remains the only commit authority.
 
 `write_atomic` creates `journal.flux.tmp`, writes and syncs content, renames it
 to `journal.flux`, then syncs the parent. Tests cover the observable artifacts:
-missing journal after directory creation, incomplete temporary journal, truncated
-final journal, complete temporary journal before rename, and a complete journal
-after rename before parent sync. Missing/truncated artifacts stop open and
-preserve the directory; a complete uncommitted journal is rolled back. Low-level
+missing journal after directory creation (including known backup/temp setup
+artifacts), incomplete temporary journal, truncated final journal, complete
+temporary journal before rename, and a complete journal after rename before
+parent sync. Known pre-journal setup artifacts are discarded deterministically;
+unknown files without a journal, and truncated/malformed final journals, stop
+open and are preserved. A complete uncommitted journal is rolled back. Low-level
 write failures inside `write_atomic` itself are not injected because the
 standard library does not expose a portable hook; the closest deterministic
 filesystem states are tested instead.
+
+### Catalogue backup retention and restore
+
+Every successful canonical transaction that replaces the catalogue writes the
+prior catalogue both to `catalog.flux.bak` and to
+`backups/catalog-gen-<generation>.flux`. `catalog.flux.bak` is retained as the
+single previous-generation copy. Generation-specific backups are bounded to the
+newest `CANONICAL_BACKUP_RETENTION` generations (currently 5); pruning runs
+deterministically after successful commit/open when no transaction directory
+exists, removes oldest generations first, ignores unrelated files, and syncs the
+backup directory after deletion. Pruning refuses while any transaction
+directory is present, so active or recoverable transactions cannot lose
+protected history; interruption leaves a subset of old snapshots deletable on
+the next deterministic attempt.
+
+`CanonicalLibrary::catalogue_backup_generations` lists retained generation
+snapshots, `prune_catalogue_backups` exposes the same bounded/idempotent prune
+contract explicitly, and `restore_catalogue_backup(generation)` restores an
+older snapshot only after validating its header, current schema, library ID,
+declared generation, entity records, references and counters. Restore publishes
+through the normal canonical transaction, which first backs up the current
+catalogue, so a restore is itself reversible; invalid or incomplete backups fail
+without changing the active library. Restored catalogues do not delete newer
+unreferenced entity files; those remain on disk unreferenced rather than being
+silently destroyed.
 
 ### Real process termination
 

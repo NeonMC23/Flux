@@ -275,6 +275,47 @@ Native filesystems and large files:
   devices and long compressed tracks, and compare against the documented
   limitations rather than the null backend.
 
+### M37 backend reliability manual checks
+
+These checks are not executed by the deterministic test suite. See
+[`m37-backend-reliability.md`](m37-backend-reliability.md) for the implemented
+contracts and remaining limitations.
+
+Canonical transactions and backups:
+
+- Interrupt a disposable library during transaction preparation on the target
+  OS/network filesystem; confirm a pre-journal directory reopens deterministically
+  and unknown/malformed journals fail closed without deleting data.
+- Force a blocked rollback (read-only directory/removable media), restore access,
+  and confirm retry restores the old state; inspect no leftover restore temp
+  files under normal operation.
+- Generate more than five catalogue generations; confirm only the newest five
+  generation snapshots plus `catalog.flux.bak` remain, unrelated backup files
+  survive, and an active transaction blocks pruning.
+- Restore an older catalogue snapshot with the public API; confirm invalid
+  snapshots make no changes and a valid restore is reversible through the newly
+  written prior-generation backup.
+
+Portable recovery and history:
+
+- Make the primary catalogue unreadable (permissions) with a valid backup;
+  confirm open reports I/O and does not roll back. Repeat with a corrupt primary
+  and unreadable backup.
+- Corrupt a backup after read-only recovery opens; confirm acknowledgement
+  refuses to replace the primary.
+- Corrupt `history.flux`, reopen the same canonical root without restarting the
+  process, and confirm protection holds through save attempts and shutdown.
+
+Audio recovery and seeks:
+
+- Disconnect/reconnect a real output device while playing; confirm bounded
+  automatic recovery, explicit retry after exhaustion, and that Playing/Paused
+  intent/position survive until explicit stop/switch. Verify old callbacks cannot
+  restart audio after reinitialization.
+- Seek near the end of a long compressed file and immediately Stop, Load another
+  track, seek again, and shut down; confirm each command responds promptly and no
+  stale seek position/events leak into the new state.
+
 ## Optional future enhancements
 
 - Configurable TUI keybindings.
