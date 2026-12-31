@@ -3235,6 +3235,7 @@ struct ImportManager {
     cancel: Arc<AtomicBool>,
     progress_view: ImportProgress,
     prepared: Option<PreparedImport>,
+    background_operation_id: Option<u64>,
     report: Option<ImportApplyReport>,
     error: Option<String>,
     drop_hover: bool,
@@ -3296,6 +3297,7 @@ impl ImportManager {
             cancel: Arc::new(AtomicBool::new(false)),
             progress_view: ImportProgress::default(),
             prepared: None,
+            background_operation_id: None,
             report: None,
             error: None,
             drop_hover: false,
@@ -3441,6 +3443,7 @@ impl ImportManager {
         self.error = None;
         self.report = None;
         self.prepared = None;
+        self.background_operation_id = None;
     }
 
     fn reset_for_selection(&mut self) {
@@ -3449,6 +3452,7 @@ impl ImportManager {
         self.selected = None;
         self.browser = None;
         self.prepared = None;
+        self.background_operation_id = None;
         self.report = None;
         self.error = None;
         self.progress = Arc::new(Mutex::new(ImportProgress::default()));
@@ -6078,10 +6082,6 @@ impl FluxReady {
         };
         let cancel_requested = manager.cancel.load(Ordering::Acquire);
         if prepared.cancelled || cancel_requested {
-            // A cancel request can arrive after the copy worker has finished
-            // but before this result is processed. Nothing has been published
-            // yet, so honour it and remove this preparation's unpublished
-            // copies rather than starting an irreversible commit.
             if cancel_requested && !prepared.cancelled {
                 for path in &prepared.created_files {
                     let _ = std::fs::remove_file(path);
@@ -6092,8 +6092,6 @@ impl FluxReady {
             manager.progress_view.message =
                 "Import cancelled; no catalogue changes were made.".to_owned();
             manager.prepared = Some(prepared);
-            // An explicit cancellation abandons the draft; crash recovery is
-            // only offered for work the user did not deliberately cancel.
             self.clear_import_draft();
             return;
         }
@@ -6102,10 +6100,54 @@ impl FluxReady {
             manager.stage = ImportUiStage::Failed;
             return;
         };
+        manager.stage = ImportUiStage::Importing;
+        manager.report = None;
+        manager.error = None;
+        manager.cancel = Arc::new(AtomicBool::new(false));
         manager.progress_view.stage = ImportStage::WritingCatalogue;
-        manager.progress_view.message =
-            "Publishing catalogue changes… this final commit cannot be cancelled.".to_owned();
-        match self.controller.apply_import_plan(&plan, &prepared) {
+        if self.controller.storage_mode() == StorageMode::Canonical {
+            manager.progress_view.message =
+                "Publishing in the background; playback, navigation and queue stay available. Cancel is honored until the final commit begins."
+                    .to_owned();
+            manager.prepared = Some(prepared.clone());
+            match self.controller.start_import_publication(&plan, &prepared) {
+                Ok(operation_id) => {
+                    if let Some(manager) = self.import_manager.as_mut() {
+                        manager.background_operation_id = Some(operation_id);
+                    }
+                }
+                Err(error) => {
+                    self.finish_import_apply_result(prepared, Err(error));
+                }
+            }
+        } else {
+            manager.progress_view.message =
+                "Publishing catalogue changes… this final commit cannot be cancelled.".to_owned();
+            let result = self.controller.apply_import_plan(&plan, &prepared);
+            self.finish_import_apply_result(prepared, result);
+        }
+    }
+
+    fn finish_import_apply_result(
+        &mut self,
+        prepared: PreparedImport,
+        result: Result<ImportApplyReport, String>,
+    ) {
+        let Some(manager) = self.import_manager.as_mut() else {
+            match result {
+                Ok(report) => {
+                    self.lifecycle_msg = Some(format!(
+                        "Import complete: {} new, {} updated, {} skipped, {} failed.",
+                        report.imported, report.updated, report.skipped, report.failed
+                    ));
+                }
+                Err(error) => self.lifecycle_msg = Some(error),
+            }
+            return;
+        };
+        manager.background_operation_id = None;
+        manager.prepared = Some(prepared);
+        match result {
             Ok(report) => {
                 let failed = report.failed > 0 && !import_has_committed_success(&report);
                 if failed {
@@ -6123,11 +6165,9 @@ impl FluxReady {
                     manager.progress_view.message = "Import complete.".to_owned();
                 }
                 manager.report = Some(report);
-                manager.prepared = Some(prepared);
             }
             Err(error) => {
                 manager.error = Some(error.clone());
-                manager.prepared = Some(prepared);
                 manager.stage = ImportUiStage::Failed;
                 manager.progress_view.stage = ImportStage::Failed;
                 manager.progress_view.message = error;
@@ -6139,11 +6179,88 @@ impl FluxReady {
             .and_then(|manager| manager.report.as_ref())
             .is_some_and(|report| report.failed == 0 || report.imported + report.updated > 0);
         if should_clear {
-            // Nothing is left to recover: either the whole reviewed batch was
-            // published, or at least one Track was published and replaying the
-            // draft could duplicate it. Only an all-failed commit keeps the
-            // journal.
             self.clear_import_draft();
+        }
+    }
+
+    fn poll_background_import_publication(&mut self) {
+        let Some(operation_id) = self
+            .import_manager
+            .as_ref()
+            .and_then(|manager| manager.background_operation_id)
+        else {
+            return;
+        };
+        if let Some((id, result)) = self.controller.take_background_import_result()
+            && id == operation_id
+        {
+            match result {
+                flux_app::BackgroundTaskResult::Completed(report) => {
+                    let prepared = self
+                        .import_manager
+                        .as_mut()
+                        .and_then(|manager| manager.prepared.take())
+                        .unwrap_or_default();
+                    self.finish_import_apply_result(prepared, Ok(report));
+                }
+                flux_app::BackgroundTaskResult::Cancelled => {
+                    if let Some(manager) = self.import_manager.as_mut() {
+                        manager.background_operation_id = None;
+                        manager.cancel = Arc::new(AtomicBool::new(false));
+                        manager.error = None;
+                        manager.stage = ImportUiStage::Cancelled;
+                        manager.progress_view.stage = ImportStage::Cancelled;
+                        manager.progress_view.message =
+                            "Import cancelled before publication; no catalogue changes were made. The reviewed draft is preserved."
+                                .to_owned();
+                    }
+                }
+                flux_app::BackgroundTaskResult::Failed(error) => {
+                    if let Some(manager) = self.import_manager.as_mut() {
+                        manager.background_operation_id = None;
+                        manager.cancel = Arc::new(AtomicBool::new(false));
+                        manager.error = Some(error.clone());
+                        manager.stage = ImportUiStage::Failed;
+                        manager.progress_view.stage = ImportStage::Failed;
+                        manager.progress_view.message = error;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(status) = self
+            .controller
+            .background_operation()
+            .filter(|status| status.id == operation_id)
+            && let Some(manager) = self.import_manager.as_mut()
+            && manager.background_operation_id == Some(operation_id)
+        {
+            let (stage, message) = match status.state {
+                flux_app::BackgroundOperationState::Running => (
+                    ImportStage::WritingCatalogue,
+                    format!("{} — {}", status.phase, status.message),
+                ),
+                flux_app::BackgroundOperationState::Cancelling => (
+                    ImportStage::WritingCatalogue,
+                    format!("Cancellation requested — {}", status.message),
+                ),
+                flux_app::BackgroundOperationState::Succeeded => {
+                    (ImportStage::Completed, status.message.clone())
+                }
+                flux_app::BackgroundOperationState::Failed => {
+                    (ImportStage::Failed, status.message.clone())
+                }
+                flux_app::BackgroundOperationState::Cancelled => {
+                    (ImportStage::Cancelled, status.message.clone())
+                }
+            };
+            manager.progress_view.stage = stage;
+            manager.progress_view.message = message;
+            manager.progress_view.done = status.done;
+            manager.progress_view.total = status.total;
+            if status.state != flux_app::BackgroundOperationState::Running {
+                manager.cancel.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -9776,9 +9893,24 @@ impl FluxReady {
                 if abandon {
                     self.clear_import_draft();
                     self.import_manager = None;
-                } else if let Some(manager) = self.import_manager.as_mut() {
-                    manager.cancel.store(true, Ordering::Release);
-                    manager.progress_view.message = "Cancelling at the next safe point…".to_owned();
+                } else {
+                    let background_publication =
+                        self.import_manager.as_ref().is_some_and(|manager| {
+                            manager.stage == ImportUiStage::Importing
+                                && manager.background_operation_id.is_some()
+                        });
+                    if background_publication {
+                        self.controller.cancel_background_operation();
+                    }
+                    if let Some(manager) = self.import_manager.as_mut() {
+                        manager.cancel.store(true, Ordering::Release);
+                        manager.progress_view.message = if background_publication {
+                            "Cancellation requested; if the final commit already started it will finish atomically."
+                                .to_owned()
+                        } else {
+                            "Cancelling at the next safe point…".to_owned()
+                        };
+                    }
                 }
             }
             Message::OpenLibraryPressed => {
@@ -11608,7 +11740,18 @@ impl FluxReady {
                 }
             }
             Message::Tick => {
-                self.controller.poll();
+                let events = self.controller.poll();
+                if events.iter().any(|event| {
+                    matches!(
+                        event,
+                        flux_app::ControllerEvent::LibraryChanged
+                            | flux_app::ControllerEvent::HistoryChanged
+                    )
+                }) {
+                    self.invalidate_search_cache();
+                    *self.dashboard_cache.borrow_mut() = None;
+                }
+                self.poll_background_import_publication();
                 if self.controller.active_library_missing() {
                     if !self.library_missing {
                         self.library_missing = true;
@@ -11630,11 +11773,18 @@ impl FluxReady {
                 }
                 let mut start_dropped_scan = false;
                 if let Some(manager) = self.import_manager.as_mut() {
-                    manager.progress_view = manager
-                        .progress
-                        .lock()
-                        .map(|progress| progress.clone())
-                        .unwrap_or_default();
+                    if manager.background_operation_id.is_none()
+                        && matches!(
+                            manager.stage,
+                            ImportUiStage::Scanning | ImportUiStage::Importing
+                        )
+                    {
+                        manager.progress_view = manager
+                            .progress
+                            .lock()
+                            .map(|progress| progress.clone())
+                            .unwrap_or_default();
+                    }
                     if manager
                         .drop_deadline
                         .is_some_and(|deadline| deadline.elapsed() >= Duration::from_millis(220))
@@ -13300,7 +13450,8 @@ impl FluxReady {
                 ),
                 ImportUiStage::Importing => (
                     "Importing…".to_owned(),
-                    "The final commit cannot be cancelled.".to_owned(),
+                    "Publishing in the background; Cancel is honored until the final commit begins."
+                        .to_owned(),
                 ),
                 ImportUiStage::Completed => (
                     "Import complete".to_owned(),
@@ -25678,6 +25829,18 @@ mod tests {
     fn send(gui: &mut FluxReady, message: Message) {
         let session = gui.controller.library_session();
         let _task = gui.update(message.with_library_session(session));
+        if !gui.controller.is_background_operation_running() {
+            return;
+        }
+        // GUI background operations are asynchronous in production. Tests
+        // that drive one message at a time pump the shared poll/tick path so
+        // assertions still observe the settled state deterministically.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while gui.controller.is_background_operation_running() && Instant::now() < deadline {
+            let session = gui.controller.library_session();
+            let _ = gui.update(Message::Tick.with_library_session(session));
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -33333,6 +33496,62 @@ mod tests {
         assert_eq!(gui.controller.current_queue_entry_id(), None);
         assert!(gui.controller.track(id).is_some());
         let _ = active;
+        gui.controller.shutdown();
+    }
+    #[test]
+    fn canonical_import_publication_enters_background_stage_before_completion() {
+        let dir = TempDir::new("gui-import-background-stage");
+        let root = dir.path().join("library");
+        let source_dir = dir.path().join("source");
+        std::fs::create_dir_all(&source_dir).expect("source");
+        let source = source_dir.join("background.wav");
+        std::fs::write(&source, minimal_wav()).expect("wav");
+        let mut gui = open_canonical_gui(&dir, &root);
+        let plan = open_gui_import_review(&mut gui, vec![source]);
+        let prepared = prepare_import_files(
+            &plan,
+            Arc::new(Mutex::new(ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let session = gui.controller.library_session();
+        let _ = gui.update(
+            Message::ImportPrepared(0, 0, Box::new(prepared)).with_library_session(session),
+        );
+        {
+            let manager = gui.import_manager.as_ref().expect("manager");
+            assert_eq!(
+                manager.stage,
+                ImportUiStage::Importing,
+                "error={:?} bg={:?} lifecycle={:?}",
+                manager.error,
+                manager.background_operation_id,
+                gui.lifecycle_msg
+            );
+            assert!(
+                manager.background_operation_id.is_some(),
+                "canonical import publication is owned by the shared background controller"
+            );
+            assert!(gui.controller.is_background_operation_running());
+            assert!(
+                gui.controller.background_operation().is_some(),
+                "frontends can render shared operation status"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while gui.controller.is_background_operation_running() && Instant::now() < deadline {
+            let _ = gui.update(Message::Tick);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = gui.update(Message::Tick);
+        let manager = gui.import_manager.as_ref().expect("manager");
+        assert_eq!(manager.stage, ImportUiStage::Completed);
+        assert_eq!(manager.background_operation_id, None);
+        assert_eq!(
+            manager.report.as_ref().map(|report| report.imported),
+            Some(1)
+        );
+        assert_eq!(gui.controller.tracks().len(), 1);
+        assert!(!gui.controller.is_background_operation_running());
         gui.controller.shutdown();
     }
 }

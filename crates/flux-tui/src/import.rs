@@ -38,6 +38,7 @@ pub(crate) struct TuiImport {
     pub(crate) rx: Receiver<ImportWorkerMessage>,
     pub(crate) worker: Option<JoinHandle<()>>,
     pub(crate) plan: Option<ImportPlan>,
+    pub(crate) background_operation_id: Option<u64>,
     pub(crate) selected: usize,
     pub(crate) scroll: usize,
     pub(crate) error: Option<String>,
@@ -171,6 +172,7 @@ impl Tui {
             rx,
             worker: Some(worker),
             plan: None,
+            background_operation_id: None,
             selected: 0,
             scroll: 0,
             error: None,
@@ -256,7 +258,6 @@ impl Tui {
                     .import_ui
                     .as_ref()
                     .is_some_and(|ui| ui.cancel.load(Ordering::Acquire));
-                let plan = self.import_ui.as_mut().and_then(|ui| ui.plan.take());
                 if prepared.cancelled || cancel_requested {
                     if cancel_requested && !prepared.cancelled {
                         for path in &prepared.created_files {
@@ -269,54 +270,175 @@ impl Tui {
                         Some("Import cancelled during preparation; no catalogue changes were made and unpublished copies were removed.".to_owned());
                     return;
                 }
-                let Some(plan) = plan else {
+                let Some(plan) = self.import_ui.as_ref().and_then(|ui| ui.plan.clone()) else {
                     self.import_ui = None;
                     self.mode = Mode::Normal;
                     self.lifecycle_msg = Some("The reviewed import plan was lost.".to_owned());
                     return;
                 };
-                self.import_ui = None;
-                match self.controller.apply_import_plan(&plan, &prepared) {
-                    Ok(report) => {
-                        let summary = format!(
-                            "Import complete: {} new, {} updated, {} skipped, {} failed, {} discovery issue(s).",
-                            report.imported,
-                            report.updated,
-                            report.skipped,
-                            report.failed,
-                            plan.issues.len()
-                        );
-                        let mut details = plan
-                            .issues
-                            .iter()
-                            .map(|issue| format!("{} — {}", issue.path().display(), issue.reason()))
-                            .collect::<Vec<_>>();
-                        details.extend(
-                            report
-                                .items
-                                .iter()
-                                .filter(|item| item.state == flux_app::ImportItemState::Failed)
-                                .map(|item| item.message.clone()),
-                        );
-                        if details.is_empty() {
-                            self.lifecycle_msg = Some(summary);
-                            self.mode = Mode::Normal;
-                        } else {
-                            self.lifecycle_msg = Some(summary.clone());
-                            details.insert(0, summary);
-                            self.open_info("Import results", details);
+                if self.controller.storage_mode() == flux_app::StorageMode::Canonical {
+                    match self.controller.start_import_publication(&plan, &prepared) {
+                        Ok(operation_id) => {
+                            if let Some(ui) = self.import_ui.as_mut() {
+                                ui.background_operation_id = Some(operation_id);
+                                ui.cancel = Arc::new(AtomicBool::new(false));
+                                ui.error = None;
+                            }
+                            self.mode = Mode::ImportPublishing;
+                            self.lifecycle_msg = Some(
+                                "Publishing catalogue changes in the background; playback and navigation stay available. Esc cancels before the final commit."
+                                    .to_owned(),
+                            );
+                        }
+                        Err(error) => {
+                            if let Some(ui) = self.import_ui.as_mut() {
+                                ui.error = Some(error);
+                            }
+                            self.mode = Mode::ImportReview;
+                            self.lifecycle_msg = Some(
+                                "Import publication could not start; the reviewed plan is unchanged."
+                                    .to_owned(),
+                            );
                         }
                     }
-                    Err(error) => {
-                        self.mode = Mode::Normal;
-                        self.lifecycle_msg = Some(error);
+                } else {
+                    self.import_ui = None;
+                    match self.controller.apply_import_plan(&plan, &prepared) {
+                        Ok(report) => self.finish_tui_import_report(&plan, report),
+                        Err(error) => {
+                            self.mode = Mode::Normal;
+                            self.lifecycle_msg = Some(error);
+                        }
                     }
                 }
             }
         }
     }
 
+    fn finish_tui_import_report(&mut self, plan: &ImportPlan, report: flux_app::ImportApplyReport) {
+        let summary = format!(
+            "Import complete: {} new, {} updated, {} skipped, {} failed, {} discovery issue(s).",
+            report.imported,
+            report.updated,
+            report.skipped,
+            report.failed,
+            plan.issues.len()
+        );
+        let mut details = plan
+            .issues
+            .iter()
+            .map(|issue| format!("{} — {}", issue.path().display(), issue.reason()))
+            .collect::<Vec<_>>();
+        details.extend(
+            report
+                .items
+                .iter()
+                .filter(|item| item.state == flux_app::ImportItemState::Failed)
+                .map(|item| item.message.clone()),
+        );
+        if details.is_empty() {
+            self.lifecycle_msg = Some(summary);
+            self.mode = Mode::Normal;
+        } else {
+            self.lifecycle_msg = Some(summary.clone());
+            details.insert(0, summary);
+            self.open_info("Import results", details);
+        }
+    }
+
+    pub(crate) fn poll_background_import(&mut self) {
+        if self.mode != Mode::ImportPublishing {
+            return;
+        }
+        let Some(operation_id) = self
+            .import_ui
+            .as_ref()
+            .and_then(|ui| ui.background_operation_id)
+        else {
+            return;
+        };
+        if let Some((id, result)) = self.controller.take_background_import_result()
+            && id == operation_id
+        {
+            match result {
+                flux_app::BackgroundTaskResult::Completed(report) => {
+                    let plan = self.import_ui.as_mut().and_then(|ui| ui.plan.take());
+                    self.import_ui = None;
+                    if let Some(plan) = plan {
+                        self.finish_tui_import_report(&plan, report);
+                    } else {
+                        self.mode = Mode::Normal;
+                        self.lifecycle_msg = Some("The reviewed import plan was lost.".to_owned());
+                    }
+                }
+                flux_app::BackgroundTaskResult::Cancelled => {
+                    if let Some(ui) = self.import_ui.as_mut() {
+                        ui.background_operation_id = None;
+                        ui.cancel = Arc::new(AtomicBool::new(false));
+                        ui.error = None;
+                    }
+                    self.mode = Mode::ImportReview;
+                    self.lifecycle_msg = Some(
+                        "Import cancelled before publication; no catalogue changes were made. The reviewed plan is preserved."
+                            .to_owned(),
+                    );
+                }
+                flux_app::BackgroundTaskResult::Failed(error) => {
+                    if let Some(ui) = self.import_ui.as_mut() {
+                        ui.background_operation_id = None;
+                        ui.cancel = Arc::new(AtomicBool::new(false));
+                        ui.error = Some(error.clone());
+                    }
+                    self.mode = Mode::ImportReview;
+                    self.lifecycle_msg = Some(format!(
+                        "Import publication failed; the reviewed plan is preserved: {error}"
+                    ));
+                }
+            }
+            return;
+        }
+        if let Some(status) = self
+            .controller
+            .background_operation()
+            .filter(|status| status.id == operation_id)
+        {
+            self.lifecycle_msg = Some(format!("{} — {}", status.phase, status.message));
+            if let Some(ui) = self.import_ui.as_mut()
+                && status.state != flux_app::BackgroundOperationState::Running
+            {
+                ui.cancel.store(true, Ordering::Release);
+            }
+        }
+    }
+
     pub(crate) fn import_progress_snapshot(&self) -> ImportProgress {
+        if let Some(ui) = self.import_ui.as_ref()
+            && let Some(operation_id) = ui.background_operation_id
+            && let Some(status) = self
+                .controller
+                .background_operation()
+                .filter(|status| status.id == operation_id)
+        {
+            return ImportProgress {
+                stage: match status.state {
+                    flux_app::BackgroundOperationState::Running
+                    | flux_app::BackgroundOperationState::Cancelling => {
+                        flux_app::ImportStage::WritingCatalogue
+                    }
+                    flux_app::BackgroundOperationState::Succeeded => {
+                        flux_app::ImportStage::Completed
+                    }
+                    flux_app::BackgroundOperationState::Failed => flux_app::ImportStage::Failed,
+                    flux_app::BackgroundOperationState::Cancelled => {
+                        flux_app::ImportStage::Cancelled
+                    }
+                },
+                done: status.done,
+                total: status.total,
+                message: format!("{} — {}", status.phase, status.message),
+                items: Vec::new(),
+            };
+        }
         self.import_ui
             .as_ref()
             .and_then(|ui| ui.progress.lock().ok().map(|progress| progress.clone()))
@@ -442,6 +564,9 @@ impl Tui {
     pub(crate) fn stop_import_worker(&mut self) {
         if let Some(ui) = self.import_ui.as_mut() {
             ui.cancel.store(true, Ordering::Release);
+            if ui.background_operation_id.is_some() {
+                self.controller.cancel_background_operation();
+            }
             if let Some(worker) = ui.worker.take() {
                 join_worker_bounded(worker);
             }
@@ -449,13 +574,27 @@ impl Tui {
         self.import_ui = None;
         if matches!(
             self.mode,
-            Mode::ImportScanning | Mode::ImportReview | Mode::ImportPreparing
+            Mode::ImportScanning
+                | Mode::ImportReview
+                | Mode::ImportPreparing
+                | Mode::ImportPublishing
         ) {
             self.mode = Mode::Normal;
         }
     }
 
     pub(crate) fn close_import_review(&mut self) {
+        if self.mode == Mode::ImportPublishing {
+            self.controller.cancel_background_operation();
+            if let Some(ui) = self.import_ui.as_mut() {
+                ui.cancel.store(true, Ordering::Release);
+            }
+            self.lifecycle_msg = Some(
+                "Cancellation requested; if the final commit already started it will finish atomically."
+                    .to_owned(),
+            );
+            return;
+        }
         if matches!(self.mode, Mode::ImportScanning | Mode::ImportPreparing) {
             if let Some(ui) = self.import_ui.as_mut() {
                 ui.cancel.store(true, Ordering::Release);
@@ -481,6 +620,17 @@ impl Tui {
     }
 
     pub(crate) fn handle_import_progress_key(&mut self, key: KeyEvent, ctrl_c: bool) -> bool {
+        if ctrl_c || key.code == KeyCode::Char('q') {
+            self.stop_import_worker();
+            return true;
+        }
+        if key.code == KeyCode::Esc {
+            self.close_import_review();
+        }
+        false
+    }
+
+    pub(crate) fn handle_import_publishing_key(&mut self, key: KeyEvent, ctrl_c: bool) -> bool {
         if ctrl_c || key.code == KeyCode::Char('q') {
             self.stop_import_worker();
             return true;

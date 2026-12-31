@@ -64,6 +64,7 @@ impl Tui {
                     | Mode::ImportScanning
                     | Mode::ImportReview
                     | Mode::ImportPreparing
+                    | Mode::ImportPublishing
             )
         {
             self.line(
@@ -84,7 +85,10 @@ impl Tui {
             Mode::QueueView => "queue",
             Mode::InfoView => "help",
             Mode::LyricsView => "lyrics",
-            Mode::ImportScanning | Mode::ImportReview | Mode::ImportPreparing => "import",
+            Mode::ImportScanning
+            | Mode::ImportReview
+            | Mode::ImportPreparing
+            | Mode::ImportPublishing => "import",
             Mode::FormInput => "edit",
             Mode::CommandInput => "command",
             Mode::TrackMovePick => "move",
@@ -155,7 +159,10 @@ impl Tui {
             Mode::InfoView => self.info_title.clone(),
             Mode::QueueView => "Queue · stable entry order".to_owned(),
             Mode::LyricsView => self.lyrics_title.clone(),
-            Mode::ImportScanning | Mode::ImportReview | Mode::ImportPreparing => {
+            Mode::ImportScanning
+            | Mode::ImportReview
+            | Mode::ImportPreparing
+            | Mode::ImportPublishing => {
                 "Import · Source → Destination → Verify → Import".to_owned()
             }
             Mode::FormInput => self
@@ -430,6 +437,10 @@ impl Tui {
             }
             Mode::ImportScanning | Mode::ImportPreparing => {
                 "Import worker running — Esc cancels · q quits after the worker stops.".to_owned()
+            }
+            Mode::ImportPublishing => {
+                "Publishing in background — Esc requests cancellation before the final commit · navigation and playback stay available · q quits."
+                    .to_owned()
             }
             Mode::ImportReview if width < 80 => {
                 "Review — ↑/↓ · Space toggle · u update · Enter import · Esc cancel"
@@ -1588,7 +1599,10 @@ impl Tui {
         width: usize,
     ) -> std::io::Result<()> {
         let progress = self.import_progress_snapshot();
-        if matches!(self.mode, Mode::ImportScanning | Mode::ImportPreparing) {
+        if matches!(
+            self.mode,
+            Mode::ImportScanning | Mode::ImportPreparing | Mode::ImportPublishing
+        ) {
             let stage = match progress.stage {
                 ImportStage::Discovering => "Discovering files",
                 ImportStage::ReadingMetadata => "Reading local metadata",

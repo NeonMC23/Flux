@@ -282,6 +282,9 @@ enum Mode {
     ImportReview,
     /// A cancellable copy/preparation phase is running in a worker.
     ImportPreparing,
+    /// Canonical catalogue publication is running in the shared controller
+    /// background worker; navigation and playback stay available.
+    ImportPublishing,
     /// Editing the selected track as `title|album|track|disc|artist-id`.
     TrackEditInput,
     /// Creating a stable artist by name (`P`).
@@ -1658,6 +1661,7 @@ impl Tui {
             self.poll_audio_workers();
             let events = self.controller.poll();
             self.apply_controller_events(events);
+            self.poll_background_import();
             self.draw(out)?;
             let active_visualizer = self.viz_visible
                 && self.layout != LayoutMode::Compact
@@ -1886,6 +1890,7 @@ impl Tui {
             Mode::ImportScanning | Mode::ImportPreparing => {
                 return self.handle_import_progress_key(key, ctrl_c);
             }
+            Mode::ImportPublishing => return self.handle_import_publishing_key(key, ctrl_c),
             Mode::ImportReview => return self.handle_import_review_key(key, ctrl_c),
             Mode::ImportParticipants => {
                 if ctrl_c {
@@ -4963,6 +4968,7 @@ impl Tui {
                     | Mode::ImportScanning
                     | Mode::ImportReview
                     | Mode::ImportPreparing
+                    | Mode::ImportPublishing
                     | Mode::ConfirmPreserveIndex
                     | Mode::ConfirmAcknowledgeRecovery
                     | Mode::LyricsExportInput
@@ -5196,6 +5202,9 @@ fn cancel_message(mode: Mode) -> Option<&'static str> {
         Mode::ImportInput => Some("Import cancelled; no files were imported."),
         Mode::ImportScanning | Mode::ImportPreparing => {
             Some("Import cancelled; no catalogue changes were made.")
+        }
+        Mode::ImportPublishing => {
+            Some("Import publication cancelled before commit; no catalogue changes were made.")
         }
         Mode::ImportReview => Some("Import review closed; nothing was copied or published."),
         Mode::ImportParticipants | Mode::ImportParticipantPick => {
@@ -5517,10 +5526,17 @@ mod tests {
         key(tui, KeyCode::Enter);
     }
 
+    fn poll_all_background(tui: &mut Tui) {
+        tui.poll_import_worker();
+        let events = tui.controller.poll();
+        tui.apply_controller_events(events);
+        tui.poll_background_import();
+    }
+
     fn wait_for_mode(tui: &mut Tui, mode: Mode) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
-            tui.poll_import_worker();
+            poll_all_background(tui);
             if tui.mode == mode {
                 return;
             }
@@ -5535,7 +5551,7 @@ mod tests {
     fn wait_for_tracks(tui: &mut Tui, count: usize) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
-            tui.poll_import_worker();
+            poll_all_background(tui);
             if tui.controller.tracks().len() == count {
                 return;
             }
@@ -5550,10 +5566,13 @@ mod tests {
     fn wait_for_import_done(tui: &mut Tui) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
-            tui.poll_import_worker();
+            poll_all_background(tui);
             if !matches!(
                 tui.mode,
-                Mode::ImportScanning | Mode::ImportReview | Mode::ImportPreparing
+                Mode::ImportScanning
+                    | Mode::ImportReview
+                    | Mode::ImportPreparing
+                    | Mode::ImportPublishing
             ) {
                 return;
             }
