@@ -4437,6 +4437,73 @@ mod tests {
     }
 
     #[test]
+    fn compressed_formats_enter_crossfade_using_scanned_durations() {
+        let dir = TempDir::new("compressed-crossfade");
+        for (ext, bytes) in [
+            ("mp3", REFERENCE_MP3),
+            ("aac", REFERENCE_AAC),
+            ("m4a", REFERENCE_M4A),
+            ("ogg", REFERENCE_OGG),
+            ("opus", REFERENCE_OPUS),
+        ] {
+            let a = dir.0.join(format!("a.{ext}"));
+            let b = dir.0.join(format!("b.{ext}"));
+            fs::write(&a, bytes).expect("write a");
+            fs::write(&b, bytes).expect("write b");
+            let (engine, control) = EngineHandle::spawn_null(44_100, 1);
+            assert_eq!(engine.set_crossfade_ms(500), 500);
+            let (id_a, id_b) = (TrackId::new(1), TrackId::new(2));
+            let (entry_a, entry_b) = (QueueEntryId::new(300), QueueEntryId::new(301));
+            engine.load_entry(id_a, entry_a, a);
+            let loaded = collect_events_until(&engine, |event| {
+                matches!(
+                    event,
+                    EngineEvent::Loaded { .. } | EngineEvent::Error { .. }
+                )
+            });
+            assert!(
+                matches!(loaded.last(), Some(EngineEvent::Loaded { info, .. }) if info.duration.is_some()),
+                "{ext}: loaded duration {loaded:?}"
+            );
+            engine.preload_entry(id_b, entry_b, b);
+            let preloaded = collect_events_until(&engine, |event| {
+                matches!(
+                    event,
+                    EngineEvent::Preloaded { .. } | EngineEvent::PreloadFailed { .. }
+                )
+            });
+            assert!(
+                matches!(preloaded.last(), Some(EngineEvent::Preloaded { info, .. }) if info.duration.is_some()),
+                "{ext}: preloaded duration {preloaded:?}"
+            );
+            engine.play();
+            start_playing(&engine, &control);
+            let events = drive_until(&engine, &control, |event| {
+                matches!(
+                    event,
+                    EngineEvent::Transitioned { .. } | EngineEvent::Error { .. }
+                )
+            });
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    EngineEvent::Transitioned {
+                        from_id,
+                        to_id,
+                        overlap_frames,
+                        ..
+                    } if *from_id == id_a && *to_id == id_b && *overlap_frames > 0
+                )),
+                "{ext}: expected crossfade transition, got {events:?}"
+            );
+            let diagnostics = engine.diagnostics();
+            assert_eq!(diagnostics.crossfades, 1, "{ext}: {diagnostics:?}");
+            assert_eq!(diagnostics.gapless_transitions, 0, "{ext}: {diagnostics:?}");
+            engine.shutdown();
+        }
+    }
+
+    #[test]
     fn equal_power_envelope_is_defined_for_one_frame_and_endpoints() {
         use std::collections::VecDeque;
 
@@ -5684,6 +5751,11 @@ mod tests {
     const AAC_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tone.aac");
     const M4A_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tone.m4a");
     const MP3_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/silence.mp3");
+    const REFERENCE_MP3: &[u8] = include_bytes!("../tests/fixtures/reference-tone.mp3");
+    const REFERENCE_AAC: &[u8] = include_bytes!("../tests/fixtures/reference-tone.aac");
+    const REFERENCE_M4A: &[u8] = include_bytes!("../tests/fixtures/reference-tone.m4a");
+    const REFERENCE_OGG: &[u8] = include_bytes!("../tests/fixtures/reference-tone.ogg");
+    const REFERENCE_OPUS: &[u8] = include_bytes!("../tests/fixtures/reference-tone.opus");
 
     #[test]
     fn compressed_formats_play_through_engine_with_audible_content() {

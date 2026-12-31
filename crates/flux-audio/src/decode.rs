@@ -37,16 +37,21 @@
 //! whole (compressed) file into memory, and none of them requires an
 //! audio device.
 //!
-//! Deliberate limits of this milestone, all reported rather than
-//! papered over: no multichannel (surround-mapping) Opus; MP3/ADTS/Ogg
-//! streams report no upfront duration; stream parameters must not
+//! Deliberate limits, reported rather than papered over: no
+//! multichannel (surround-mapping) Opus; stream parameters must not
 //! change mid-file; only the first Ogg logical stream and the first
-//! AAC track of an MP4 are decoded.
+//! AAC track of an MP4 are decoded. Duration is scanned from MP3 and
+//! ADTS frames, MP4 track/edit metadata, and Ogg final granules.
+//! Sample-accurate edge trimming requires container metadata: LAME/Info
+//! delay+padding for MP3, a single gapless edit list for AAC in MP4, and
+//! the final granule for Vorbis/Opus. ADTS itself has no standardized
+//! encoder-delay/end-padding metadata, so its edges are not trimmed and
+//! must not be described as sample-accurate gapless.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -185,6 +190,318 @@ fn check_params(
         ));
     }
     Ok(())
+}
+
+fn duration_from_frames(frames: u64, sample_rate: u32) -> Option<Duration> {
+    (frames > 0 && sample_rate > 0)
+        .then(|| Duration::from_secs_f64(frames as f64 / f64::from(sample_rate)))
+}
+
+/// Rescales an integer frame/time quantity without going through `f32`.
+fn rescale_frames(value: u64, numerator: u32, denominator: u32) -> u64 {
+    if denominator == 0 {
+        return 0;
+    }
+    let scaled = (u128::from(value) * u128::from(numerator) + u128::from(denominator) / 2)
+        / u128::from(denominator);
+    scaled.min(u128::from(u64::MAX)) as u64
+}
+
+fn read_file_at(file: &mut File, position: u64, buffer: &mut [u8]) -> Option<()> {
+    let end = position.checked_add(buffer.len() as u64)?;
+    if end > file.metadata().ok()?.len() {
+        return None;
+    }
+    file.seek(SeekFrom::Start(position)).ok()?;
+    file.read_exact(buffer).ok()?;
+    Some(())
+}
+
+/// Returns the byte offset immediately after a leading ID3v2 tag.
+fn skip_id3v2(file: &mut File, file_len: u64) -> Option<u64> {
+    if file_len < 10 {
+        return Some(0);
+    }
+    let mut header = [0u8; 10];
+    read_file_at(file, 0, &mut header)?;
+    if &header[..3] != b"ID3" {
+        return Some(0);
+    }
+    if header[3] == 0xFF || header[4] == 0xFF || header[6..10].iter().any(|b| b & 0x80 != 0) {
+        return Some(0);
+    }
+    let size = (u64::from(header[6]) << 21)
+        | (u64::from(header[7]) << 14)
+        | (u64::from(header[8]) << 7)
+        | u64::from(header[9]);
+    let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
+    let end = 10u64.checked_add(size)?.checked_add(footer)?;
+    (end <= file_len).then_some(end)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Mp3Timing {
+    duration: Option<Duration>,
+    skip_frames: u64,
+    total_frames: Option<u64>,
+}
+
+struct Mp3FrameHeader {
+    frame_len: usize,
+    sample_rate: u32,
+    samples_per_frame: u64,
+    xing_offset: usize,
+}
+
+fn parse_mp3_frame_header(header: &[u8; 4]) -> Option<Mp3FrameHeader> {
+    if header[0] != 0xFF || header[1] & 0xE0 != 0xE0 {
+        return None;
+    }
+    let version = (header[1] >> 3) & 0x03;
+    let layer = (header[1] >> 1) & 0x03;
+    if version == 1 || layer != 1 {
+        return None;
+    }
+    let mpeg1 = version == 3;
+    let bitrate_index = usize::from(header[2] >> 4);
+    let rate_index = usize::from((header[2] >> 2) & 0x03);
+    if bitrate_index == 0 || bitrate_index == 15 || rate_index == 3 {
+        return None;
+    }
+    let bitrates_mpeg1: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    let bitrates_mpeg2: [u32; 16] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+    let sample_rates_mpeg1: [u32; 3] = [44_100, 48_000, 32_000];
+    let sample_rates_mpeg2: [u32; 3] = [22_050, 24_000, 16_000];
+    let sample_rates_mpeg25: [u32; 3] = [11_025, 12_000, 8_000];
+    let bitrate = if mpeg1 {
+        bitrates_mpeg1[bitrate_index]
+    } else {
+        bitrates_mpeg2[bitrate_index]
+    };
+    let sample_rate = match version {
+        3 => sample_rates_mpeg1[rate_index],
+        2 => sample_rates_mpeg2[rate_index],
+        0 => sample_rates_mpeg25[rate_index],
+        _ => return None,
+    };
+    let padding = usize::from((header[2] >> 1) & 0x01);
+    let coefficient = if mpeg1 { 144u32 } else { 72u32 };
+    let frame_len = (usize::try_from(coefficient * bitrate * 1_000 / sample_rate).ok()?)
+        .checked_add(padding)?;
+    if frame_len < 4 {
+        return None;
+    }
+    let mono = header[3] >> 6 == 3;
+    let side_info = if mpeg1 {
+        if mono { 17 } else { 32 }
+    } else if mono {
+        9
+    } else {
+        17
+    };
+    Some(Mp3FrameHeader {
+        frame_len,
+        sample_rate,
+        samples_per_frame: if mpeg1 { 1_152 } else { 576 },
+        xing_offset: 4 + side_info,
+    })
+}
+
+fn scan_mp3_timing(path: &Path) -> Option<Mp3Timing> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut position = skip_id3v2(&mut file, file_len)?;
+    let mut first: Option<(Mp3FrameHeader, u64)> = None;
+    let mut frame_count = 0u64;
+    while position.checked_add(4)? <= file_len {
+        let mut header = [0u8; 4];
+        read_file_at(&mut file, position, &mut header)?;
+        if &header[..3] == b"TAG" || &header[..3] == b"ID3" {
+            break;
+        }
+        let Some(parsed) = parse_mp3_frame_header(&header) else {
+            if first.is_some() {
+                break;
+            }
+            position += 1;
+            continue;
+        };
+        let Some(next) = position.checked_add(parsed.frame_len as u64) else {
+            break;
+        };
+        if next > file_len {
+            break;
+        }
+        if first.is_none() {
+            first = Some((parsed, position));
+        }
+        frame_count = frame_count.saturating_add(1);
+        position = next;
+    }
+    let (header, first_position) = first?;
+    if frame_count == 0 {
+        return None;
+    }
+    let read_len = header.frame_len.min(256);
+    let mut first_frame = vec![0u8; read_len];
+    read_file_at(&mut file, first_position, &mut first_frame)?;
+    let xing_present = first_frame.len() >= header.xing_offset + 4
+        && matches!(
+            &first_frame[header.xing_offset..header.xing_offset + 4],
+            b"Xing" | b"Info"
+        );
+    let xing_frames = if xing_present && first_frame.len() >= header.xing_offset + 12 {
+        let flags = u32::from_be_bytes(
+            first_frame[header.xing_offset + 4..header.xing_offset + 8]
+                .try_into()
+                .ok()?,
+        );
+        (flags & 0x01 != 0).then(|| {
+            u64::from(u32::from_be_bytes(
+                first_frame[header.xing_offset + 8..header.xing_offset + 12]
+                    .try_into()
+                    .expect("four bytes"),
+            ))
+        })
+    } else {
+        None
+    };
+    // A Xing/Info frame is a metadata carrier, not audio. minimp3 emits
+    // its silent payload, so it must be skipped before delay trimming.
+    let header_frame_skip = if xing_present {
+        header.samples_per_frame
+    } else {
+        0
+    };
+    let physical_audio_frames = frame_count.saturating_sub(u64::from(xing_present));
+    let audio_frames = xing_frames
+        .filter(|frames| *frames > 0 && *frames <= physical_audio_frames)
+        .unwrap_or(physical_audio_frames);
+    let raw_frames = audio_frames.checked_mul(header.samples_per_frame)?;
+    let mut skip_frames = header_frame_skip;
+    let mut total_frames = None;
+    if xing_present {
+        let lame_start = header.xing_offset + 120;
+        if first_frame.len() >= lame_start + 24
+            && matches!(
+                &first_frame[lame_start..lame_start + 4],
+                b"LAME" | b"Lavc" | b"Lavf" | b"GOGO"
+            )
+        {
+            let delay = (u64::from(first_frame[lame_start + 21]) << 4)
+                | u64::from(first_frame[lame_start + 22] >> 4);
+            let padding = (u64::from(first_frame[lame_start + 22] & 0x0F) << 8)
+                | u64::from(first_frame[lame_start + 23]);
+            let trimmed = delay.saturating_add(padding);
+            if trimmed > 0 && trimmed < raw_frames {
+                // minimp3/MPEG Layer III has a 529-sample decoder delay in
+                // addition to the encoder delay recorded by LAME. Keeping
+                // a fixed presentation length while advancing the start by
+                // both delays leaves the correct tail trim.
+                skip_frames = skip_frames.saturating_add(delay).saturating_add(529);
+                total_frames = Some(raw_frames - trimmed);
+            }
+        }
+    }
+    Some(Mp3Timing {
+        duration: duration_from_frames(total_frames.unwrap_or(raw_frames), header.sample_rate),
+        skip_frames,
+        total_frames,
+    })
+}
+
+fn parse_adts_frame_header(header: &[u8; 7]) -> Option<(usize, u32, u64)> {
+    if header[0] != 0xFF || header[1] & 0xF0 != 0xF0 || header[1] & 0x06 != 0 {
+        return None;
+    }
+    let rate_index = usize::from((header[2] >> 2) & 0x0F);
+    const RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    let sample_rate = *RATES.get(rate_index)?;
+    let header_len = if header[1] & 1 != 0 { 7 } else { 9 };
+    let frame_len = (usize::from(header[3] & 0x03) << 11)
+        | (usize::from(header[4]) << 3)
+        | usize::from(header[5] >> 5);
+    if frame_len < header_len {
+        return None;
+    }
+    let raw_blocks = u64::from(header[6] & 0x03) + 1;
+    Some((frame_len, sample_rate, raw_blocks * 1_024))
+}
+
+fn scan_adts_duration(path: &Path) -> Option<Duration> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut position = skip_id3v2(&mut file, file_len)?;
+    let mut sample_rate = None;
+    let mut frames = 0u64;
+    let mut total_raw_blocks = 0u64;
+    while position.checked_add(7)? <= file_len {
+        let mut header = [0u8; 7];
+        read_file_at(&mut file, position, &mut header)?;
+        let Some((frame_len, rate, raw_blocks)) = parse_adts_frame_header(&header) else {
+            if frames == 0 {
+                if &header[..3] == b"TAG" {
+                    break;
+                }
+                position += 1;
+                continue;
+            }
+            break;
+        };
+        let Some(next) = position.checked_add(frame_len as u64) else {
+            break;
+        };
+        if next > file_len {
+            break;
+        }
+        sample_rate.get_or_insert(rate);
+        frames = frames.saturating_add(1);
+        total_raw_blocks = total_raw_blocks.saturating_add(raw_blocks);
+        position = next;
+    }
+    duration_from_frames(total_raw_blocks, sample_rate?)
+}
+
+fn ogg_last_granule(path: &Path, serial: u32) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut position = 0u64;
+    let mut last = None;
+    while position.checked_add(27)? <= file_len {
+        let mut header = [0u8; 27];
+        read_file_at(&mut file, position, &mut header)?;
+        if &header[..4] != b"OggS" || header[4] != 0 {
+            break;
+        }
+        let granule = i64::from_le_bytes(header[6..14].try_into().ok()?);
+        let page_serial = u32::from_le_bytes(header[14..18].try_into().ok()?);
+        let segments = usize::from(header[26]);
+        let mut table = [0u8; 255];
+        let table_end = position.checked_add(27 + segments as u64)?;
+        if table_end > file_len {
+            break;
+        }
+        read_file_at(&mut file, position + 27, &mut table[..segments])?;
+        let body_len: u64 = table[..segments].iter().map(|n| u64::from(*n)).sum();
+        let Some(next) = table_end.checked_add(body_len) else {
+            break;
+        };
+        if next > file_len {
+            break;
+        }
+        if page_serial == serial && granule >= 0 {
+            last = Some(granule as u64);
+        }
+        position = next;
+    }
+    last
 }
 
 /// A pull-based decoder producing interleaved `f32` samples in the
@@ -558,12 +875,15 @@ struct Mp3Decoder {
     done: bool,
     /// Learned from the first audio frame during `open`.
     info: StreamInfo,
+    skip_frames: u64,
+    remaining_frames: Option<u64>,
     path: PathBuf,
 }
 
 impl Mp3Decoder {
     fn open(path: &Path) -> Result<Self, DecodeError> {
         let file = File::open(path)?;
+        let timing = scan_mp3_timing(path);
         let mut this = Self {
             reader: BufReader::new(file),
             decoder: Minimp3::new(),
@@ -575,8 +895,10 @@ impl Mp3Decoder {
             info: StreamInfo {
                 sample_rate: 0,
                 channels: 0,
-                duration: None,
+                duration: timing.and_then(|timing| timing.duration),
             },
+            skip_frames: timing.map_or(0, |timing| timing.skip_frames),
+            remaining_frames: timing.and_then(|timing| timing.total_frames),
             path: path.to_path_buf(),
         };
         // Prime: decode until the first audio frame is buffered (this
@@ -679,8 +1001,25 @@ impl Mp3Decoder {
                         ),
                     ));
                 }
-                let count = frame.samples_per_channel * usize::from(frame.channels);
-                self.pending.extend(self.scratch[..count].iter().copied());
+                let channels = usize::from(frame.channels);
+                let mut start_frame = 0usize;
+                let mut frames = frame.samples_per_channel;
+                let skip = self.skip_frames.min(frames as u64) as usize;
+                start_frame += skip;
+                frames -= skip;
+                self.skip_frames -= skip as u64;
+                if let Some(remaining) = self.remaining_frames.as_mut() {
+                    let keep = (*remaining).min(frames as u64) as usize;
+                    frames = keep;
+                    *remaining -= keep as u64;
+                    if *remaining == 0 {
+                        self.done = true;
+                    }
+                }
+                let begin = start_frame * channels;
+                let end = begin + frames * channels;
+                self.pending
+                    .extend(self.scratch[begin..end].iter().copied());
                 self.window.drain(..frame.consumed);
                 return Ok(true);
             }
@@ -786,7 +1125,10 @@ impl AdtsAacDecoder {
             info: StreamInfo {
                 sample_rate: 0,
                 channels: 0,
-                duration: None,
+                // ADTS has no standardized encoder-delay/end-padding
+                // metadata. This is the scanned frame duration, not a
+                // promise of sample-accurate gapless edges.
+                duration: scan_adts_duration(path),
             },
             path: path.to_path_buf(),
         };
@@ -947,12 +1289,12 @@ fn next_stream_packet(
     reader: &mut OggPacketReader,
     serial: u32,
     path: &Path,
-) -> Result<Option<Vec<u8>>, DecodeError> {
+) -> Result<Option<ogg::Packet>, DecodeError> {
     loop {
         match reader.read_packet() {
             Ok(Some(packet)) => {
                 if packet.stream_serial() == serial {
-                    return Ok(Some(packet.data));
+                    return Ok(Some(packet));
                 }
             }
             Ok(None) => return Ok(None),
@@ -969,6 +1311,8 @@ struct VorbisDecoder {
     ident: lewton::header::IdentHeader,
     setup: lewton::header::SetupHeader,
     window_state: lewton::audio::PreviousWindowRight,
+    /// PCM frames decoded before the final granule trim.
+    decoded_frames: u64,
     pending: VecDeque<f32>,
     done: bool,
     info: StreamInfo,
@@ -995,7 +1339,7 @@ impl VorbisDecoder {
             )
         })?;
         catch_codec_panics(path, "Vorbis", || {
-            lewton::header::read_header_comment(&comment)
+            lewton::header::read_header_comment(&comment.data)
                 .map(|_| ())
                 .map_err(|e| malformed(path, format!("invalid Vorbis comment header: {e}")))
         })?;
@@ -1007,16 +1351,18 @@ impl VorbisDecoder {
         })?;
         let setup = catch_codec_panics(path, "Vorbis", || {
             lewton::header::read_header_setup(
-                &setup_packet,
+                &setup_packet.data,
                 ident.audio_channels,
                 (ident.blocksize_0, ident.blocksize_1),
             )
             .map_err(|e| malformed(path, format!("invalid Vorbis setup header: {e}")))
         })?;
+        let duration = ogg_last_granule(path, serial)
+            .and_then(|samples| duration_from_frames(samples, ident.audio_sample_rate));
         let info = StreamInfo {
             sample_rate: ident.audio_sample_rate,
             channels,
-            duration: None,
+            duration,
         };
         Ok(Self {
             reader,
@@ -1024,6 +1370,7 @@ impl VorbisDecoder {
             ident,
             setup,
             window_state: lewton::audio::PreviousWindowRight::new(),
+            decoded_frames: 0,
             pending: VecDeque::new(),
             done: false,
             info,
@@ -1043,24 +1390,36 @@ impl VorbisDecoder {
             return Ok(false);
         };
         let path = self.path.clone();
-        let channels_pcm = catch_codec_panics(&path, "Vorbis", || {
+        let mut channels_pcm = catch_codec_panics(&path, "Vorbis", || {
             lewton::audio::read_audio_packet_generic::<Vec<Vec<f32>>>(
                 &self.ident,
                 &self.setup,
-                &packet,
+                &packet.data,
                 &mut self.window_state,
             )
             .map_err(|e| malformed(&path, format!("Vorbis decode failed: {e}")))
         })?;
+        // The final packet may contain padding beyond the stream's final
+        // granule position. The granule is the total PCM frame count for
+        // the whole logical stream, including every earlier packet.
+        if packet.last_in_stream() {
+            let target = packet.absgp_page().saturating_sub(self.decoded_frames);
+            let target = usize::try_from(target).unwrap_or(usize::MAX);
+            for plane in &mut channels_pcm {
+                plane.truncate(target);
+            }
+        }
+        let frames = channels_pcm.first().map_or(0, Vec::len);
         // Interleave per-channel planes into pending.
         if let Some((first, rest)) = channels_pcm.split_first() {
-            for frame in 0..first.len() {
+            for frame in 0..frames {
                 self.pending.push_back(first[frame]);
                 for plane in rest {
                     self.pending.push_back(plane[frame]);
                 }
             }
         }
+        self.decoded_frames = self.decoded_frames.saturating_add(frames as u64);
         Ok(true)
     }
 }
@@ -1092,10 +1451,10 @@ struct OpusDecoder {
     decoder: opus_pure::OpusDecoder,
     /// First audio packet, when the stream had no OpusTags packet to
     /// skip and the packet read for that check turned out to be audio.
-    stashed: Option<Vec<u8>>,
+    stashed: Option<ogg::Packet>,
     scratch: Box<[f32; OPUS_MAX_PACKET_FRAMES * 2]>,
-    /// Frames left to discard at the start (OpusHead `pre_skip`).
-    preskip: usize,
+    /// RFC 7845 pre-skip and final-granule trimming.
+    trim: opus_pure::Trim,
     pending: VecDeque<f32>,
     done: bool,
     info: StreamInfo,
@@ -1121,7 +1480,9 @@ impl OpusDecoder {
             ));
         }
         let channels = first.data[9];
-        let preskip = u16::from_le_bytes([first.data[10], first.data[11]]) as usize;
+        let preskip = u16::from_le_bytes([first.data[10], first.data[11]]);
+        let input_rate = u32::from_le_bytes(first.data[12..16].try_into().expect("rate bytes"));
+        let output_gain = i16::from_le_bytes(first.data[16..18].try_into().expect("gain bytes"));
         let family = first.data[18];
         if family != 0 {
             return Err(unsupported(
@@ -1136,16 +1497,35 @@ impl OpusDecoder {
                 format!("{channels}-channel Opus is not supported (mono/stereo only)"),
             ));
         }
-        let decoder =
+        if preskip == u16::MAX {
+            return Err(malformed(path, "invalid Opus pre-skip".to_string()));
+        }
+        let head = opus_pure::OpusHead {
+            channel_count: channels,
+            pre_skip: preskip,
+            input_sample_rate: input_rate,
+            output_gain_q8: output_gain,
+            mapping_family: 0,
+            stream_count: 1,
+            coupled_count: channels.saturating_sub(1),
+            channel_mapping: Vec::new(),
+        };
+        let trim = opus_pure::Trim::new(&head, OPUS_DECODE_RATE as i32, usize::from(channels))
+            .map_err(|e| malformed(path, format!("invalid Opus trim metadata: {e}")))?;
+        let mut decoder =
             opus_pure::OpusDecoder::new(OPUS_DECODE_RATE as i32, usize::from(channels))
                 .map_err(|e| malformed(path, format!("could not create Opus decoder: {e}")))?;
+        decoder.gain_q8 = i32::from(output_gain);
         let serial = first.stream_serial();
+        let duration = ogg_last_granule(path, serial)
+            .map(|granule| granule.saturating_sub(u64::from(preskip)))
+            .and_then(|samples| duration_from_frames(samples, OPUS_DECODE_RATE));
         // RFC 7845 wants exactly one OpusTags header packet next;
         // skip it if present, but tolerate streams where audio starts
         // immediately by stashing that packet instead of dropping it.
         let mut stashed = None;
         if let Some(second) = next_stream_packet(&mut reader, serial, path)?
-            && !second.starts_with(b"OpusTags")
+            && !second.data.starts_with(b"OpusTags")
         {
             stashed = Some(second);
         }
@@ -1155,13 +1535,13 @@ impl OpusDecoder {
             decoder,
             stashed,
             scratch: Box::new([0.0; OPUS_MAX_PACKET_FRAMES * 2]),
-            preskip,
+            trim,
             pending: VecDeque::new(),
             done: false,
             info: StreamInfo {
                 sample_rate: OPUS_DECODE_RATE,
                 channels: u16::from(channels),
-                duration: None,
+                duration,
             },
             path: path.to_path_buf(),
         })
@@ -1184,17 +1564,17 @@ impl OpusDecoder {
         let path = self.path.clone();
         let frames = catch_codec_panics(&path, "Opus", || {
             self.decoder
-                .decode(&packet, OPUS_MAX_PACKET_FRAMES, &mut self.scratch[..])
+                .decode(&packet.data, OPUS_MAX_PACKET_FRAMES, &mut self.scratch[..])
                 .map_err(|e| malformed(&path, format!("Opus decode failed: {e}")))
         })?;
         let channels = usize::from(self.info.channels);
-        let skip = self.preskip.min(frames);
-        self.preskip -= skip;
-        self.pending.extend(
-            self.scratch[skip * channels..frames * channels]
-                .iter()
-                .copied(),
+        let meta = opus_pure::OggPacket::new(
+            Vec::new(),
+            packet.absgp_page() as i64,
+            packet.last_in_stream(),
         );
+        let range = self.trim.keep_range(&meta, frames * channels);
+        self.pending.extend(self.scratch[range].iter().copied());
         Ok(true)
     }
 }
@@ -1214,6 +1594,42 @@ impl Decoder for OpusDecoder {
 
 // ------------------------------------------------------------- MP4/M4A --
 
+#[derive(Debug, Clone, Copy)]
+struct Mp4EditTiming {
+    media_time: u64,
+    segment_duration: u64,
+    movie_timescale: u32,
+    media_timescale: u32,
+}
+
+/// A single non-empty edit-list entry expresses both AAC encoder priming
+/// (`media_time`) and the exact presentation duration (`segment_duration`).
+/// More complex edit lists are deliberately not guessed at.
+fn mp4_edit_timing(track: &mp4::Mp4Track, movie_timescale: u32) -> Option<Mp4EditTiming> {
+    let entries = &track.trak.edts.as_ref()?.elst.as_ref()?.entries;
+    if entries.len() != 1 {
+        return None;
+    }
+    let entry = &entries[0];
+    if entry.media_rate != 1 || entry.media_rate_fraction != 0 {
+        return None;
+    }
+    if entry.segment_duration == 0
+        || entry.media_time == u64::MAX
+        || entry.media_time == u64::from(u32::MAX)
+        || movie_timescale == 0
+        || track.timescale() == 0
+    {
+        return None;
+    }
+    Some(Mp4EditTiming {
+        media_time: entry.media_time,
+        segment_duration: entry.segment_duration,
+        movie_timescale,
+        media_timescale: track.timescale(),
+    })
+}
+
 /// AAC inside MP4 (`.m4a`, `.m4b`, `.mp4`): the `mp4` crate demuxes
 /// access units, `rusty_aac` decodes them with an
 /// `AudioSpecificConfig` rebuilt from the track's esds box. ALAC
@@ -1224,6 +1640,9 @@ struct Mp4AacDecoder {
     track_id: u32,
     next_sample: u32,
     sample_count: u32,
+    edit_timing: Option<Mp4EditTiming>,
+    trim_start_frames: u64,
+    remaining_frames: Option<u64>,
     pending: VecDeque<f32>,
     /// Rate/channels come from the first decoded sample (this is what
     /// makes HE-AAC output rates and PS stereo report correctly).
@@ -1239,7 +1658,8 @@ impl Mp4AacDecoder {
                 .map_err(|e| malformed(path, format!("not a readable MP4/M4A file: {e}")))
         })?;
         // Find the first AAC audio track and its decoder config.
-        let (track_id, sample_count, duration, asc) = {
+        let movie_timescale = reader.timescale();
+        let (track_id, sample_count, duration, asc, edit_timing) = {
             let mut found = None;
             for (id, track) in reader.tracks() {
                 if !matches!(track.media_type(), Ok(mp4::MediaType::AAC)) {
@@ -1281,7 +1701,13 @@ impl Mp4AacDecoder {
                     ((aot << 3) | (freq >> 1)) as u8,
                     (((freq & 1) << 7) | (chan << 3)) as u8,
                 ];
-                found = Some((*id, track.sample_count(), track.duration(), asc));
+                found = Some((
+                    *id,
+                    track.sample_count(),
+                    track.duration(),
+                    asc,
+                    mp4_edit_timing(track, movie_timescale),
+                ));
                 break;
             }
             found.ok_or_else(|| {
@@ -1307,6 +1733,9 @@ impl Mp4AacDecoder {
             track_id,
             next_sample: 1,
             sample_count,
+            edit_timing,
+            trim_start_frames: 0,
+            remaining_frames: None,
             pending: VecDeque::new(),
             info: StreamInfo {
                 sample_rate: 0,
@@ -1328,7 +1757,7 @@ impl Mp4AacDecoder {
     /// Decodes one MP4 sample (access unit) into `pending`. Returns
     /// false once every sample has been read.
     fn step(&mut self) -> Result<bool, DecodeError> {
-        if self.next_sample > self.sample_count {
+        if self.next_sample > self.sample_count || self.remaining_frames == Some(0) {
             return Ok(false);
         }
         let path = self.path.clone();
@@ -1354,6 +1783,17 @@ impl Mp4AacDecoder {
             check_params(&path, "AAC", audio.sample_rate, audio.channels)?;
             self.info.sample_rate = audio.sample_rate;
             self.info.channels = audio.channels;
+            if let Some(edit) = self.edit_timing {
+                self.trim_start_frames =
+                    rescale_frames(edit.media_time, self.info.sample_rate, edit.media_timescale);
+                let total = rescale_frames(
+                    edit.segment_duration,
+                    self.info.sample_rate,
+                    edit.movie_timescale,
+                );
+                self.remaining_frames = Some(total);
+                self.info.duration = duration_from_frames(total, self.info.sample_rate);
+            }
         } else if audio.sample_rate != self.info.sample_rate || audio.channels != self.info.channels
         {
             return Err(malformed(
@@ -1365,7 +1805,22 @@ impl Mp4AacDecoder {
                 ),
             ));
         }
-        self.pending.extend(audio.samples);
+        let channels = usize::from(self.info.channels);
+        let mut start_frame = 0usize;
+        let mut frames = audio.samples.len() / channels;
+        let skip = self.trim_start_frames.min(frames as u64) as usize;
+        start_frame += skip;
+        frames -= skip;
+        self.trim_start_frames -= skip as u64;
+        if let Some(remaining) = self.remaining_frames.as_mut() {
+            let keep = (*remaining).min(frames as u64) as usize;
+            frames = keep;
+            *remaining -= keep as u64;
+        }
+        let begin = start_frame * channels;
+        let end = begin + frames * channels;
+        self.pending
+            .extend(audio.samples[begin..end].iter().copied());
         Ok(true)
     }
 }
@@ -1400,6 +1855,11 @@ mod tests {
     const OPUS_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tone.opus");
     const AAC_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tone.aac");
     const M4A_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tone.m4a");
+    const REFERENCE_MP3: &[u8] = include_bytes!("../tests/fixtures/reference-tone.mp3");
+    const REFERENCE_AAC: &[u8] = include_bytes!("../tests/fixtures/reference-tone.aac");
+    const REFERENCE_M4A: &[u8] = include_bytes!("../tests/fixtures/reference-tone.m4a");
+    const REFERENCE_OGG: &[u8] = include_bytes!("../tests/fixtures/reference-tone.ogg");
+    const REFERENCE_OPUS: &[u8] = include_bytes!("../tests/fixtures/reference-tone.opus");
 
     /// Minimal unique temp directory, removed on drop.
     struct TempDir(PathBuf);
@@ -1637,15 +2097,87 @@ mod tests {
     }
 
     #[test]
+    fn reference_compressed_transitions_have_accurate_durations_and_trimmed_edges() {
+        let dir = TempDir::new("reference-transitions");
+        let reference_frames: usize = 88_200;
+        for (name, bytes, expected_frames, rate, trimmed) in [
+            (
+                "reference.mp3",
+                REFERENCE_MP3,
+                reference_frames,
+                44_100,
+                true,
+            ),
+            (
+                "reference.m4a",
+                REFERENCE_M4A,
+                reference_frames,
+                44_100,
+                true,
+            ),
+            (
+                "reference.ogg",
+                REFERENCE_OGG,
+                reference_frames,
+                44_100,
+                true,
+            ),
+            ("reference.opus", REFERENCE_OPUS, 96_000, 48_000, true),
+            // ADTS has no standardized delay/padding metadata: its scanned
+            // duration and decoded samples are the raw 88 AAC frames.
+            ("reference.aac", REFERENCE_AAC, 90_112, 44_100, false),
+        ] {
+            let path = dir.write(name, bytes);
+            let (info, samples) = decode_all(&path);
+            assert_eq!(info.sample_rate, rate, "{name}");
+            let channels = usize::from(info.channels);
+            let frames = samples.len() / channels;
+            assert_eq!(frames, expected_frames, "{name}: decoded frame count");
+            let duration = info.duration.unwrap_or_else(|| panic!("{name}: duration"));
+            let expected_duration = Duration::from_secs_f64(expected_frames as f64 / rate as f64);
+            assert!(
+                duration.abs_diff(expected_duration) <= Duration::from_micros(1),
+                "{name}: duration {duration:?} != {expected_duration:?}"
+            );
+            let peak = peak(&samples);
+            assert!((0.05..=0.8).contains(&peak), "{name}: peak {peak}");
+            if trimmed {
+                let edge_frames = 200 * channels;
+                let head_rms = (samples[..edge_frames]
+                    .iter()
+                    .map(|sample| sample * sample)
+                    .sum::<f32>()
+                    / edge_frames as f32)
+                    .sqrt();
+                let tail_rms = (samples[samples.len() - edge_frames..]
+                    .iter()
+                    .map(|sample| sample * sample)
+                    .sum::<f32>()
+                    / edge_frames as f32)
+                    .sqrt();
+                assert!(
+                    head_rms > 0.05,
+                    "{name}: trimmed head still has delay ({head_rms})"
+                );
+                assert!(
+                    tail_rms > 0.05,
+                    "{name}: trimmed tail still has padding ({tail_rms})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mp3_fixture_decodes_to_silence_with_correct_shape() {
         let dir = TempDir::new("mp3");
         let path = dir.write("silence.mp3", MP3_FIXTURE);
         let (info, samples) = decode_all(&path);
         assert_eq!(info.sample_rate, 44_100);
         assert_eq!(info.channels, 2);
-        assert_eq!(
-            info.duration, None,
-            "MP3 streams report no upfront duration"
+        let duration = info.duration.expect("frame-scanned MP3 duration");
+        assert!(
+            (Duration::from_millis(520)..=Duration::from_millis(525)).contains(&duration),
+            "20 unscanned frames at 44.1 kHz: {duration:?}"
         );
         // 20 silent MPEG-1 Layer III frames × 1152 samples/channel.
         assert_eq!(samples.len(), 20 * 1152 * 2);

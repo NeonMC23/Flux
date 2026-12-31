@@ -347,9 +347,11 @@ cargo run -p flux-tui --features cpal -- ~/Music # optional folder opens import 
   pipeline at the exact
   source-frame boundary, without restarting the output stream. An optional
   equal-power crossfade of 0–5000 ms can overlap the outgoing and incoming
-  sources; zero retains gapless playback. Crossfade is off by default and is
-  configured in the GUI **Settings** view (`K`) or the TUI (`K` toggles,
-  `[`/`]` adjusts by 250 ms). The shared setting is stored in
+  sources; zero retains gapless playback. MP3, MP4 edit-list AAC, Vorbis and
+  Opus use authoritative container timing for duration and edge trimming; ADTS
+  AAC reports scanned duration without claiming sample-accurate trimmed edges.
+  Crossfade is off by default and is configured in the GUI **Settings** view
+  (`K`) or the TUI (`K` toggles, `[`/`]` adjusts by 250 ms). The shared setting is stored in
   `<config>/flux/settings.json`. A local `AudioDiagnostics` snapshot exposes
   callback/underrun/ring/transition counters without callback logging or
   telemetry; deterministic stress coverage is documented in the canonical

@@ -773,17 +773,27 @@ For a one-frame overlap the incoming frame wins (outgoing gain 0, incoming gain
 can exceed unity under equal-power gains, so the mixed sample is clamped to the
 nominal interleaved f32 output range; the tests cover this headroom policy.
 
-The Controller-visible `Transitioned` event is emitted at the **start** of the
-overlap, at the first mixed output frame. The incoming `QueueEntryId` becomes
-current there, its source-relative position is zero, and lyrics/artwork/history
-follow the incoming entry. The outgoing tail continues fading out after that
-event but is no longer the visible/current source. Crossfade completion emits no
-second event. A queue mutation before the start event invalidates the queued
-mixed audio, flushes that unpromoted generation and reopens the audible current
-source at its reported position before preparing the newly authorized entry;
-this recovery path may contain silence and is not advertised as gapless.
-Seek, stop, explicit load, cancellation and replacement likewise invalidate an
-obsolete overlap.
+The engine emits `Transitioned` at the start of the overlap, at the first mixed
+output frame. For a gapless handoff the Controller adopts the incoming entry
+immediately. For a crossfade overlap it records an explicit foreground
+transition: the outgoing entry remains the displayed/current model entry until
+the engine's `TransitionFinished` event at the end of the overlap. While that
+transition is active, pause/resume targets the composite engine state without
+reloading either deck; position advances on the outgoing source's own timeline
+from its handoff position rather than being clamped to the incoming duration.
+Seek, stop, explicit load, skip and queue selection supersede the transition.
+
+A queue mutation while the overlap is active is reconciled explicitly. Reorder,
+append and other mutations that preserve both transition entries leave it
+running; preload authorization is then computed from the incoming entry, not
+from the outgoing entry's old successor. Removing or clearing the incoming
+entry cancels the overlap and reloads the still-current outgoing entry at its
+reported outgoing-timeline position. Removing the outgoing entry stops the
+pipeline through the normal queue-removal path. A mutation before the engine
+promotes the incoming source invalidates the queued mixed audio, flushes that
+unpromoted generation and reopens the audible current source at its reported
+position before preparing the newly authorized entry; this invalidation path
+may contain silence and is not advertised as gapless.
 
 ### Crossfade settings
 
@@ -837,9 +847,25 @@ and the outgoing decoder is released once its tail has been mixed.
 
 At the engine's current support level there is only one prepared successor.
 An extremely short successor may end before the next preload arrives and falls
-through to the normal `TrackEnded` load path. Codec/container priming and
-intentional source silence remain part of the decoded material; crossfade does
-not fabricate or remove them.
+through to the normal `TrackEnded` load path. Intentional source silence remains
+decoded material; crossfade does not fabricate or remove it. Codec priming and
+padding are removed only where the container supplies authoritative timing
+metadata:
+
+- WAV and FLAC report their declared sample counts directly;
+- MP3 duration is scanned from audio frames, and LAME/Info tags supply encoder
+  delay and end padding, including minimp3's own decoder delay, for exact
+  trimming; an untagged MP3 still reports scanned duration but its edges are
+  not claimed sample-accurate;
+- AAC in MP4/M4A uses a single gapless edit-list entry to trim priming and
+  presentation padding; files with no or more complex edit lists report their
+  raw track duration and are not claimed sample-accurate;
+- Ogg Vorbis duration comes from the final granule and its last packet is
+  trimmed to that granule; Ogg Opus applies `OpusHead` pre-skip and the final
+  page granule through `opus-pure::Trim`;
+- ADTS AAC duration is scanned from ADTS frame headers. ADTS has no standardized
+  encoder-delay/end-padding metadata, so those edges remain untrimmed and ADTS
+  is explicitly not claimed as sample-accurate gapless.
 
 The Controller preloads the intended successor for Normal, Repeat One, Repeat
 All, Shuffle and Shuffle + Repeat All. A queue change or mode change replaces or
@@ -851,9 +877,11 @@ the newly authorized entry. This invalidation path is deliberately not
 advertised as gapless. The session, current entry and `to_entry` are checked
 before the Controller adopts a transition event, so a stale event from an
 earlier user action cannot overwrite the current model. If a queue mutation
-wins a boundary race after the event, the Controller stops the pipeline and
-reconciles to the authoritative current entry rather than silently keeping the
-unauthorized successor.
+wins a boundary race after the event, the Controller cancels the overlap and
+reconciles to the authoritative model: the outgoing entry resumes at its own
+timeline position when it still owns the selection, otherwise the replacement
+entry loads through a clean generation. A transition completion event is never
+silently discarded; the same reconciliation contract applies.
 
 Playback position remains source-relative: the engine subtracts the active
 source's output-frame start from consumed frames. Preparation and buffered
@@ -2329,11 +2357,15 @@ cleanup.
     shared settings JSON file (3000 ms default duration, 0–5000 ms range). The
     outgoing tail, incoming head and mixed pending audio are bounded by the
     5-second maximum; sources whose duration is unknown or too short for a
-    meaningful tail use the gapless fallback. Gapless and crossfade have been
-    verified with deterministic synthetic sources and an instrumented null
-    backend, not by measuring real hardware. One prepared successor is
-    supported; a chain depends on the Controller preloading the following entry
-    after each accepted transition.
+    meaningful tail use the gapless fallback. Compressed formats now report
+    scanned/container duration, and MP3, MP4 edit-list AAC, Vorbis and Opus trim
+    authoritative priming/padding metadata; ADTS AAC remains untrimmed and is
+    not claimed sample-accurate. Gapless and crossfade have been verified with
+    deterministic synthetic sources, reference files and an instrumented null
+    backend, not by measuring real hardware or claiming hardware gapless
+    accuracy for formats without authoritative metadata. One prepared successor
+    is supported; a chain depends on the Controller preloading the following
+    entry after each accepted transition.
 25. Both frontends expose a confirmed queue-clear action. Individual
     removal/reorder and queue population from track/playlist actions remain
     available.
