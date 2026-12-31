@@ -3339,15 +3339,11 @@ impl Controller {
         {
             // The engine clock is already relative to the incoming source.
             // While the outgoing Track remains foregrounded, its position
-            // advances by exactly the same delivered output frames.
-            let incoming = self.engine.position();
-            let duration = self
-                .current_duration()
-                .unwrap_or(Duration::from_secs(u64::MAX / 2));
+            // advances by exactly the same delivered output frames. Its
+            // duration is independent of the incoming source's duration.
             return transition
                 .from_position
-                .saturating_add(incoming)
-                .min(duration);
+                .saturating_add(self.engine.position());
         }
         if self.engine_loaded.is_some() && self.engine_entry == current {
             return self.engine.position();
@@ -3362,9 +3358,98 @@ impl Controller {
     }
 
     /// Drops a deferred crossfade foreground. Used whenever an explicit
-    /// seek, stop, skip or queue replacement supersedes the transition.
+    /// seek, stop, skip or queue selection supersedes the transition.
     fn abort_foreground_transition(&mut self) {
         self.foreground_transition = None;
+    }
+
+    /// Whether an active foreground overlap still has both stable queue
+    /// entries and the outgoing entry as the model's current selection.
+    fn foreground_transition_valid(&self) -> bool {
+        let Some(transition) = self.foreground_transition else {
+            return false;
+        };
+        self.player.current_entry_id() == Some(transition.from_entry)
+            && self.player.current_track() == Some(transition.from_id)
+            && self
+                .player
+                .queue()
+                .entry(transition.from_entry)
+                .is_some_and(|entry| entry.track() == transition.from_id)
+            && self
+                .player
+                .queue()
+                .entry(transition.to_entry)
+                .is_some_and(|entry| entry.track() == transition.to_id)
+    }
+
+    /// Stops and reloads the model's current entry at a known position.
+    /// Used when an explicit or queue-driven action invalidates the
+    /// engine's in-flight transition but the outgoing selection survives.
+    fn reload_current_at_position(
+        &mut self,
+        position: Duration,
+        autoplay: bool,
+    ) -> Result<(), String> {
+        self.engine.stop();
+        self.engine_loaded = None;
+        self.engine_entry = None;
+        self.engine_session = None;
+        self.engine_loaded_session = None;
+        self.stream_info = None;
+        self.preloaded_entry = None;
+        let Some(id) = self.current_id() else {
+            return Ok(());
+        };
+        self.load_into_engine(id, false)?;
+        if !position.is_zero() {
+            let session = self.engine.seek(position);
+            self.engine_session = Some(session);
+        }
+        if autoplay {
+            self.engine.play();
+        }
+        Ok(())
+    }
+
+    /// Reconciles an active foreground overlap after the queue model
+    /// changes. Reorder/append may preserve the transition; removing either
+    /// participant is a cancellation boundary. When the outgoing entry is
+    /// still current it resumes at its own timeline position, never at the
+    /// incoming source's start.
+    fn reconcile_foreground_transition_after_queue_change(&mut self) {
+        let Some(transition) = self.foreground_transition else {
+            return;
+        };
+        if self.foreground_transition_valid() {
+            return;
+        }
+        let from_valid = self.player.current_entry_id() == Some(transition.from_entry)
+            && self.player.current_track() == Some(transition.from_id)
+            && self
+                .player
+                .queue()
+                .entry(transition.from_entry)
+                .is_some_and(|entry| entry.track() == transition.from_id);
+        let position = self.position_for_current_entry();
+        let autoplay = self.player.state() == PlaybackState::Playing;
+        self.foreground_transition = None;
+        self.preloaded_entry = None;
+        if from_valid {
+            if let Err(message) = self.reload_current_at_position(position, autoplay) {
+                self.fail_playback(message);
+            }
+        } else {
+            self.engine.stop();
+            self.engine_loaded = None;
+            self.engine_entry = None;
+            self.engine_session = None;
+            self.engine_loaded_session = None;
+            self.stream_info = None;
+            if self.player.state() != PlaybackState::Stopped {
+                self.sync_engine(true);
+            }
+        }
     }
 
     fn clear_restored_position(&mut self) {
@@ -3419,6 +3504,11 @@ impl Controller {
     /// stream's facts over the catalogue metadata.
     #[must_use]
     pub fn current_duration(&self) -> Option<Duration> {
+        if self.foreground_transition.is_some() {
+            // The stream facts belong to the incoming source during an
+            // overlap. Seek labels and clamps must use the outgoing Track.
+            return self.current_track().and_then(Track::duration);
+        }
         self.stream_info
             .and_then(|info| info.duration)
             .or_else(|| self.current_track().and_then(Track::duration))
@@ -3435,7 +3525,6 @@ impl Controller {
         if self.shutdown {
             return Err("Playback is shutting down.".to_owned());
         }
-        self.abort_foreground_transition();
         let Some(id) = self.current_id() else {
             let message = "Nothing is selected to seek.".to_owned();
             self.report_error(message.clone());
@@ -3453,7 +3542,10 @@ impl Controller {
         }
 
         let target = position.min(duration);
+        // Capture the outgoing history position while the foreground
+        // overlap still defines it, then cancel the transition.
         self.update_playback_history();
+        self.abort_foreground_transition();
         if self
             .audio_recovery
             .as_ref()
@@ -4100,6 +4192,7 @@ impl Controller {
             recovery.begin(reason.clone(), position_ms, entry);
         }
         self.clear_restored_position();
+        self.foreground_transition = None;
         self.audio = AudioStatus::Recovering(reason.clone());
         self.engine_loaded = None;
         self.engine_entry = None;
@@ -4237,6 +4330,7 @@ impl Controller {
         let reason =
             format!("audio output unavailable after {attempts} recovery attempts: {message}");
         self.audio = AudioStatus::DeviceUnavailable(reason.clone());
+        self.foreground_transition = None;
         self.player.stop();
         self.engine_loaded = None;
         self.engine_entry = None;
@@ -5901,6 +5995,7 @@ impl Controller {
             queue_changed |= self.player.queue_mut().remove(*id) > 0;
         }
         if current_deleted {
+            self.abort_foreground_transition();
             self.player.stop();
             self.engine.stop();
             self.engine_loaded = None;
@@ -6311,6 +6406,7 @@ impl Controller {
 
         let removed_entries = self.player.queue_mut().remove(track_id);
         if current_deleted {
+            self.abort_foreground_transition();
             self.player.stop();
             self.engine.stop();
             self.engine_loaded = None;
@@ -6986,14 +7082,15 @@ impl Controller {
     /// tracks, playlists, history, ratings and the current library are
     /// untouched. Returns the number of removed pending entries.
     pub fn clear_queue(&mut self) -> usize {
-        // Only an actively sounding (or paused) Track is protected. With
-        // playback stopped, the current selection is ordinary pending state.
-        let current =
-            if self.player.state() == PlaybackState::Stopped || self.engine_loaded.is_none() {
-                None
-            } else {
-                self.current_queue_entry_id()
-            };
+        // Only an actively playing or paused model entry is protected.
+        // During audio recovery `engine_loaded` is deliberately absent while
+        // playback intent still lives in the model, so the model state — not
+        // the transient engine ledger — owns this decision.
+        let current = if self.player.state() == PlaybackState::Stopped {
+            None
+        } else {
+            self.current_queue_entry_id()
+        };
         let pending = self
             .player
             .queue()
@@ -7011,7 +7108,6 @@ impl Controller {
         }
         let removed = pending.len();
         self.update_playback_history();
-        self.abort_foreground_transition();
         for entry in pending {
             let _ = self.player.queue_mut().remove_entry(entry);
         }
@@ -7065,6 +7161,8 @@ impl Controller {
             return Ok(false);
         };
         if was_current {
+            self.abort_foreground_transition();
+            self.preloaded_entry = None;
             self.player.stop();
             self.engine.stop();
             self.engine_loaded = None;
@@ -7999,17 +8097,34 @@ impl Controller {
                     // The engine reached a boundary before this
                     // controller saw a newer queue action. Do not let a
                     // stale handoff replace the authoritative model:
-                    // stop the pipeline and reload the model's current
-                    // entry (if any) from a clean generation.
-                    self.engine.stop();
+                    // cancel the pipeline. If the outgoing entry still
+                    // owns the model, resume its own timeline instead of
+                    // restarting it; otherwise load the new current entry.
+                    let autoplay = self.player.state() == PlaybackState::Playing;
                     self.foreground_transition = None;
+                    self.engine.stop();
                     self.engine_loaded = None;
                     self.engine_entry = None;
                     self.engine_session = None;
                     self.engine_loaded_session = None;
                     self.stream_info = None;
                     self.preloaded_entry = None;
-                    self.sync_engine(true);
+                    let current_still_outgoing = self.player.current_track() == Some(from_id)
+                        && self.current_queue_entry_id() == Some(from_entry)
+                        && self
+                            .player
+                            .queue()
+                            .entry(from_entry)
+                            .is_some_and(|entry| entry.track() == from_id);
+                    if current_still_outgoing {
+                        if let Err(message) =
+                            self.reload_current_at_position(from_position, autoplay)
+                        {
+                            self.fail_playback(message);
+                        }
+                    } else {
+                        self.sync_engine(true);
+                    }
                     self.report_error(
                         "The playback queue changed during a track transition; \
                          playback was reconciled to the current queue entry."
@@ -8080,6 +8195,14 @@ impl Controller {
                     || self.current_queue_entry_id() != Some(from_entry)
                     || !target_valid
                 {
+                    // A completion event must never be silently abandoned.
+                    // Reconcile from the outgoing timeline if it survives, or
+                    // load the model's new current entry through a clean
+                    // generation when a queue mutation superseded it.
+                    self.reconcile_foreground_transition_after_queue_change();
+                    if self.player.current_entry_id() != Some(to_entry) {
+                        events.push(ControllerEvent::PlaybackChanged);
+                    }
                     return;
                 }
                 let incoming_position = self.engine.position();
@@ -8166,6 +8289,7 @@ impl Controller {
                     None => format!("Audio error: {error}"),
                 };
                 self.update_playback_history();
+                self.foreground_transition = None;
                 self.player.stop();
                 self.engine.stop();
                 self.engine_loaded = None;
@@ -8196,6 +8320,7 @@ impl Controller {
     /// or a protected/recovered catalogue leaves the original file
     /// untouched.
     fn after_queue_change(&mut self) {
+        self.reconcile_foreground_transition_after_queue_change();
         self.sync_restored_position_entry();
         self.sync_recovery_selection();
         self.sync_shuffle_order();
@@ -8305,6 +8430,12 @@ impl Controller {
             }
             return;
         }
+        let engine_matches_model = self.foreground_transition.is_some_and(|transition| {
+            self.player.current_entry_id() == Some(transition.from_entry)
+                && self.engine_loaded == Some(transition.to_id)
+                && self.engine_entry == Some(transition.to_entry)
+        }) || (self.engine_loaded == self.player.current_track()
+            && self.engine_entry == self.current_queue_entry_id());
         match self.player.state() {
             PlaybackState::Playing => {
                 let Some(id) = self.player.current_track() else {
@@ -8317,22 +8448,16 @@ impl Controller {
                     self.preloaded_entry = None;
                     return;
                 };
-                if self.engine_loaded == Some(id)
-                    && self.engine_entry == self.current_queue_entry_id()
-                    && !force_reload
-                {
+                if engine_matches_model && !force_reload {
+                    // During an overlap the engine already owns both decks;
+                    // resuming must not reload the foreground outgoing track.
                     self.engine.play();
                 } else if let Err(message) = self.load_into_engine(id, true) {
                     self.fail_playback(message);
                 }
             }
             PlaybackState::Paused => match self.player.current_track() {
-                Some(id)
-                    if self.engine_loaded == Some(id)
-                        && self.engine_entry == self.current_queue_entry_id() =>
-                {
-                    self.engine.pause()
-                }
+                Some(_) if engine_matches_model => self.engine.pause(),
                 Some(id) => {
                     if let Err(message) = self.load_into_engine(id, false) {
                         self.fail_playback(message);
@@ -8349,6 +8474,7 @@ impl Controller {
                 }
             },
             PlaybackState::Stopped => {
+                self.foreground_transition = None;
                 self.engine.stop();
                 self.engine_loaded = None;
                 self.engine_entry = None;
@@ -8387,7 +8513,18 @@ impl Controller {
             }
             return;
         }
-        let Some(current) = self.player.queue().current_entry() else {
+        // During a foreground overlap the incoming entry is the engine's
+        // playback base. Its successor, not the outgoing entry's old next
+        // slot, is what must be prepared for the next natural transition.
+        let base_entry = self
+            .foreground_transition
+            .filter(|transition| {
+                self.engine_loaded == Some(transition.to_id)
+                    && self.engine_entry == Some(transition.to_entry)
+            })
+            .map(|transition| transition.to_entry)
+            .or_else(|| self.player.queue().current_entry().map(|entry| entry.id()));
+        let Some(current) = base_entry.and_then(|entry| self.player.queue().entry(entry)) else {
             if self.preloaded_entry.take().is_some() {
                 self.engine.cancel_preload();
             }
@@ -8479,6 +8616,7 @@ impl Controller {
     /// Common failure path: stop the model and the engine, forget the
     /// load, and tell the user. State is consistent afterwards.
     fn fail_playback(&mut self, message: String) {
+        self.foreground_transition = None;
         self.player.stop();
         self.engine.stop();
         self.engine_loaded = None;
@@ -11854,6 +11992,261 @@ mod tests {
             incoming >= Duration::from_millis(60),
             "incoming position must retain overlap playback, got {incoming:?}"
         );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn crossfade_pause_resume_keeps_the_composite_transition_alive() {
+        let dir = TempDir::new("crossfade-pause-resume");
+        let root = dir.path().join("music");
+        fs::create_dir_all(&root).expect("music dir");
+        let a_path = write_dc_wav(&root, "a.wav", 132_300, 0.2);
+        let b_path = write_dc_wav(&root, "b.wav", 132_300, 0.8);
+        let (mut controller, control) = boot(&dir);
+        scanned(&mut controller, &control, root);
+        let a = id_of(&controller, &a_path);
+        let b = id_of(&controller, &b_path);
+        controller.set_crossfade_ms(400);
+        controller.play_track(a);
+        let entry_a = controller.current_queue_entry_id().expect("entry a");
+        let entry_b = controller
+            .queue_entries()
+            .iter()
+            .find(|entry| entry.track() == b)
+            .map(|entry| entry.id())
+            .expect("entry b queued");
+        let _ = drive(&mut controller, &control, |c, _| {
+            c.foreground_transition.is_some()
+        });
+        let transition = controller.foreground_transition.expect("overlap");
+        assert_eq!(transition.from_entry, entry_a);
+        assert_eq!(transition.to_entry, entry_b);
+        let session = controller.engine_session.expect("composite session");
+
+        controller.pause();
+        assert_eq!(controller.player_state(), PlaybackState::Paused);
+        assert_eq!(
+            controller.foreground_transition.map(|t| t.to_entry),
+            Some(entry_b),
+            "pausing must not abandon the overlap"
+        );
+        assert_eq!(controller.current_queue_entry_id(), Some(entry_a));
+        assert_eq!(controller.engine_loaded, Some(b));
+        assert_eq!(controller.engine_entry, Some(entry_b));
+        assert_eq!(
+            controller.engine_session,
+            Some(session),
+            "pausing must not reload the outgoing track from position zero"
+        );
+        let paused_position = controller.position();
+        for _ in 0..12 {
+            control.drain_frames(512);
+            let _ = controller.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let frozen = controller.position();
+        assert!(
+            frozen.abs_diff(paused_position) < Duration::from_millis(40),
+            "paused overlap advanced from {paused_position:?} to {frozen:?}"
+        );
+
+        controller.play();
+        assert_eq!(controller.player_state(), PlaybackState::Playing);
+        assert_eq!(controller.engine_session, Some(session));
+        assert_eq!(controller.engine_loaded, Some(b));
+        assert_eq!(controller.engine_entry, Some(entry_b));
+        assert!(
+            controller.foreground_transition.is_some(),
+            "resuming must keep the composite transition"
+        );
+        let _ = drive(&mut controller, &control, |c, _| {
+            c.current_queue_entry_id() == Some(entry_b)
+        });
+        assert_eq!(controller.current_queue_entry_id(), Some(entry_b));
+        assert!(controller.foreground_transition.is_none());
+        controller.shutdown();
+    }
+
+    #[test]
+    fn crossfade_outgoing_position_is_not_clamped_to_incoming_duration() {
+        let dir = TempDir::new("crossfade-outgoing-timeline");
+        let root = dir.path().join("music");
+        fs::create_dir_all(&root).expect("music dir");
+        let a_path = write_dc_wav(&root, "a.wav", 132_300, 0.2);
+        let _b_path = write_dc_wav(&root, "b.wav", 44_100, 0.8);
+        let (mut controller, control) = boot(&dir);
+        scanned(&mut controller, &control, root);
+        let a = id_of(&controller, &a_path);
+        controller.set_crossfade_ms(200);
+        controller.play_track(a);
+        let _ = drive(&mut controller, &control, |c, _| {
+            c.foreground_transition.is_some()
+        });
+        assert!(controller.foreground_transition.is_some());
+        let displayed = controller.position();
+        assert!(
+            displayed > Duration::from_millis(2_500),
+            "outgoing position must advance on its own timeline, not the 1 s incoming duration: {displayed:?}"
+        );
+        assert_eq!(controller.current_id(), Some(a));
+        controller.shutdown();
+    }
+
+    #[test]
+    fn removing_or_clearing_the_incoming_entry_resumes_the_outgoing_timeline() {
+        for (name, clear) in [("remove", false), ("clear", true)] {
+            let dir = TempDir::new(&format!("crossfade-{name}-incoming"));
+            let root = dir.path().join("music");
+            fs::create_dir_all(&root).expect("music dir");
+            let a_path = write_dc_wav(&root, "a.wav", 176_400, 0.2);
+            let b_path = write_dc_wav(&root, "b.wav", 88_200, 0.8);
+            let c_path = write_dc_wav(&root, "c.wav", 44_100, 0.5);
+            let (mut controller, control) = boot(&dir);
+            scanned(&mut controller, &control, root);
+            let a = id_of(&controller, &a_path);
+            let b = id_of(&controller, &b_path);
+            let c = id_of(&controller, &c_path);
+            controller.set_crossfade_ms(200);
+            controller.play_track(a);
+            controller.enqueue_track(b).expect("enqueue b");
+            controller.enqueue_track(c).expect("enqueue c");
+            let entry_a = controller.current_queue_entry_id().expect("entry a");
+            let entry_b = controller
+                .queue_entries()
+                .iter()
+                .find(|entry| entry.track() == b)
+                .map(|entry| entry.id())
+                .expect("entry b");
+            let _ = drive(&mut controller, &control, |c, _| {
+                c.foreground_transition.is_some()
+            });
+            assert!(controller.foreground_transition.is_some(), "{name}");
+            let before = controller.position();
+            assert!(
+                before > Duration::from_millis(3_000),
+                "{name}: overlap starts near the outgoing end: {before:?}"
+            );
+            let old_session = controller.engine_session.expect("session");
+            if clear {
+                assert!(
+                    controller.clear_queue() >= 1,
+                    "{name}: pending incoming is cleared"
+                );
+            } else {
+                assert!(
+                    controller.remove_queue_entry(entry_b).expect("remove"),
+                    "{name}: incoming removed"
+                );
+            }
+            assert_eq!(controller.current_queue_entry_id(), Some(entry_a));
+            assert_eq!(controller.current_id(), Some(a));
+            assert!(controller.foreground_transition.is_none(), "{name}");
+            assert_eq!(controller.player_state(), PlaybackState::Playing);
+            assert_eq!(controller.engine_loaded, Some(a));
+            assert_eq!(controller.engine_entry, Some(entry_a));
+            assert_ne!(controller.engine_session, Some(old_session));
+            let restarted = controller.position();
+            assert!(
+                restarted >= before.saturating_sub(Duration::from_millis(40)),
+                "{name}: outgoing resumed at {restarted:?}, expected near {before:?}"
+            );
+            let _ = drive(&mut controller, &control, |c, _| {
+                c.position() > restarted + Duration::from_millis(20)
+                    || c.player_state() == PlaybackState::Stopped
+            });
+            assert!(
+                controller.last_error().is_none(),
+                "{name}: {:?}",
+                controller.last_error()
+            );
+            controller.shutdown();
+        }
+    }
+
+    #[test]
+    fn queue_growth_during_crossfade_preloads_the_incoming_entry_successor() {
+        let dir = TempDir::new("crossfade-preload-successor");
+        let root = dir.path().join("music");
+        fs::create_dir_all(&root).expect("music dir");
+        let a_path = write_dc_wav(&root, "a.wav", 88_200, 0.2);
+        let b_path = write_dc_wav(&root, "b.wav", 88_200, 0.8);
+        let c_path = write_dc_wav(&root, "c.wav", 44_100, 0.4);
+        let (mut controller, control) = boot(&dir);
+        scanned(&mut controller, &control, root);
+        let a = id_of(&controller, &a_path);
+        let b = id_of(&controller, &b_path);
+        let c = id_of(&controller, &c_path);
+        controller.set_crossfade_ms(200);
+        controller.play_track(a);
+        let entry_b = controller
+            .queue_entries()
+            .iter()
+            .find(|entry| entry.track() == b)
+            .map(|entry| entry.id())
+            .expect("entry b");
+        let _ = drive(&mut controller, &control, |c, _| {
+            c.foreground_transition.is_some()
+        });
+        controller.enqueue_track(c).expect("append c");
+        let expected_c = controller
+            .queue_entries()
+            .iter()
+            .skip_while(|entry| entry.id() != entry_b)
+            .nth(1)
+            .map(|entry| entry.id())
+            .expect("successor after incoming");
+        assert_eq!(controller.engine_loaded, Some(b));
+        assert_eq!(controller.engine_entry, Some(entry_b));
+        assert_eq!(
+            controller.preloaded_entry,
+            Some((expected_c, c)),
+            "the successor must follow the incoming entry, not re-preload it"
+        );
+        assert_ne!(expected_c, entry_b);
+        let _ = drive(&mut controller, &control, |c, _| {
+            c.current_queue_entry_id() == Some(entry_b)
+        });
+        assert_eq!(controller.current_queue_entry_id(), Some(entry_b));
+        let _ = drive(&mut controller, &control, |c, _| {
+            c.current_queue_entry_id() == Some(expected_c)
+        });
+        assert_eq!(controller.current_queue_entry_id(), Some(expected_c));
+        assert!(
+            controller.last_error().is_none(),
+            "{:?}",
+            controller.last_error()
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn clear_queue_during_audio_recovery_preserves_the_active_model_entry() {
+        let dir = TempDir::new("clear-queue-recovery");
+        let fx = fixtures(&dir);
+        let (mut controller, control) = boot(&dir);
+        scanned(&mut controller, &control, fx.root.clone());
+        let a = id_of(&controller, &fx.a);
+        controller.play_track(a);
+        let active = controller.current_queue_entry_id().expect("active entry");
+        controller.enqueue_track(a).expect("pending one");
+        controller.enqueue_track(a).expect("pending two");
+        let _ = drive(&mut controller, &control, |c, _| {
+            c.audio_diagnostics().played_frames > 0
+        });
+
+        let (factory, release, _controls) = blocking_recovery_factory(44_100, 1);
+        controller.enable_test_audio_recovery(factory);
+        inject_fatal_output(&mut controller, "simulated device loss");
+        assert_eq!(controller.engine_loaded, None);
+        assert_eq!(controller.player_state(), PlaybackState::Playing);
+        assert!(controller.clear_queue() >= 2);
+        assert_eq!(controller.queue_len(), 1);
+        assert_eq!(controller.current_queue_entry_id(), Some(active));
+        assert_eq!(controller.player_state(), PlaybackState::Playing);
+
+        release.send(()).expect("release recovery");
+        wait_for_audio_ready(&mut controller);
+        assert_eq!(controller.current_queue_entry_id(), Some(active));
         controller.shutdown();
     }
 
