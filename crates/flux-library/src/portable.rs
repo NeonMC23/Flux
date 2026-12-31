@@ -1768,7 +1768,8 @@ impl PortableStore {
         let flux_dir = root.join(FLUX_DIR_NAME);
         let primary_path = flux_dir.join(CATALOG_FILE_NAME);
         let backup_path = flux_dir.join(CATALOG_BACKUP_FILE_NAME);
-        let (primary_exists, backup_exists) = (primary_path.exists(), backup_path.exists());
+        let primary_exists = primary_path.try_exists()?;
+        let backup_exists = backup_path.try_exists()?;
         if !primary_exists && !backup_exists {
             return Err(PortableStoreError::StoreNotFound {
                 root: root.to_owned(),
@@ -1789,6 +1790,7 @@ impl PortableStore {
                     recovery: None,
                 });
             }
+            Err(err) if !recovery_may_fall_back(&err) => return Err(err),
             Err(err) => err,
         };
 
@@ -1809,6 +1811,7 @@ impl PortableStore {
                     }),
                 })
             }
+            Err(backup_err) if !recovery_may_fall_back(&backup_err) => Err(backup_err),
             Err(backup_err) => Err(PortableStoreError::BothCataloguesInvalid {
                 primary: loaded.to_string(),
                 backup: Some(backup_err.to_string()),
@@ -1872,6 +1875,16 @@ impl PortableStore {
             return Ok(());
         }
         let backup = self.flux_dir.join(CATALOG_BACKUP_FILE_NAME);
+        // Revalidate the backup before replacing the primary: a backup that
+        // changed or became unreadable after open must not be promoted.
+        let validated = load_generation(&self.flux_dir, CATALOG_BACKUP_FILE_NAME, self.policy)?;
+        if validated.catalog.library_id != self.library_id
+            || validated.catalog.generation != self.generation
+        {
+            return Err(PortableStoreError::InvalidStore(
+                "backup catalogue changed after recovery was opened".to_owned(),
+            ));
+        }
         let bytes = fs::read(&backup)?;
         let temp = temp_path_for(&self.flux_dir, CATALOG_FILE_NAME);
         write_synced(&temp, &bytes)?;
@@ -2800,6 +2813,17 @@ impl PortableStore {
 }
 
 // ---------------------------------------------------------------- loading ---
+
+/// Fallback to the previous generation is only valid when the primary data is
+/// missing or fails validation. Permission, availability, and other transient
+/// I/O failures must be surfaced so the caller can retry without rolling back
+/// a possibly recoverable primary generation.
+fn recovery_may_fall_back(err: &PortableStoreError) -> bool {
+    !matches!(
+        err,
+        PortableStoreError::Io(io) if io.kind() != std::io::ErrorKind::NotFound
+    )
+}
 
 fn load_generation(
     flux_dir: &Path,
@@ -5517,6 +5541,90 @@ mod tests {
         assert!(opened.recovery.is_some());
         assert_eq!(opened.store.len(), 3);
         assert!(opened.store.is_recovered_read_only());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_primary_access_failure_does_not_fall_back_or_rewrite() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("portable_transient_primary");
+        two_generation_store(&dir);
+        let primary = flux_dir(&dir).join(CATALOG_FILE_NAME);
+        let backup = flux_dir(&dir).join(CATALOG_BACKUP_FILE_NAME);
+        let primary_before = fs::read(&primary).expect("primary bytes");
+        let backup_before = fs::read(&backup).expect("backup bytes");
+        fs::set_permissions(&primary, fs::Permissions::from_mode(0o000)).expect("lock primary");
+        let result = PortableStore::open(dir.path());
+        fs::set_permissions(&primary, fs::Permissions::from_mode(0o644)).expect("restore primary");
+
+        assert!(
+            matches!(
+                result,
+                Err(PortableStoreError::Io(ref err))
+                    if err.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "transient access failure must be surfaced as Io, got: {:?}",
+            result.err().map(|err| err.to_string())
+        );
+        assert_eq!(fs::read(&primary).expect("primary after"), primary_before);
+        assert_eq!(fs::read(&backup).expect("backup after"), backup_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_backup_access_failure_is_surfaced_not_reported_as_corruption() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("portable_transient_backup");
+        two_generation_store(&dir);
+        let primary = flux_dir(&dir).join(CATALOG_FILE_NAME);
+        let backup = flux_dir(&dir).join(CATALOG_BACKUP_FILE_NAME);
+        fs::write(&primary, b"corrupt primary").expect("corrupt primary");
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o000)).expect("lock backup");
+        let result = PortableStore::open(dir.path());
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o644)).expect("restore backup");
+
+        assert!(
+            matches!(
+                result,
+                Err(PortableStoreError::Io(ref err))
+                    if err.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "unreadable backup must surface as Io, got: {:?}",
+            result.err().map(|err| err.to_string())
+        );
+        assert_eq!(
+            fs::read(&primary).expect("primary preserved"),
+            b"corrupt primary"
+        );
+    }
+
+    #[test]
+    fn acknowledge_recovery_revalidates_backup_before_replacing_primary() {
+        let dir = TempDir::new("portable_ack_revalidate");
+        two_generation_store(&dir);
+        let primary = flux_dir(&dir).join(CATALOG_FILE_NAME);
+        let backup = flux_dir(&dir).join(CATALOG_BACKUP_FILE_NAME);
+        fs::write(&primary, b"corrupt primary").expect("corrupt primary");
+        let mut opened = PortableStore::open(dir.path()).expect("recover from backup");
+        assert!(opened.recovery.is_some());
+        fs::write(&backup, b"backup changed into garbage").expect("damage backup");
+
+        let error = opened
+            .store
+            .acknowledge_recovery()
+            .expect_err("changed backup must not be promoted");
+        assert!(
+            matches!(error, PortableStoreError::Malformed { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(opened.store.is_recovered_read_only());
+        assert_eq!(
+            fs::read(&primary).expect("primary preserved"),
+            b"corrupt primary",
+            "failed acknowledgement must not replace the primary"
+        );
     }
 
     #[test]
