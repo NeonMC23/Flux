@@ -229,6 +229,52 @@ Typography/cards:
 - Inspect monospace durations, long titles, card clipping and themed surfaces at
   80/100/133/140% scale.
 
+### M36 backend hardening manual checks
+
+These checks are **not executed by the deterministic test suite** and remain
+required before claiming physical-device or native-platform validation. See
+[`m36-backend-hardening.md`](m36-backend-hardening.md) for the implemented
+contracts.
+
+Crossfade lifecycle on real output:
+
+- Pause during an audible crossfade and resume; confirm the outgoing track does
+  not restart and both decks continue from their frozen positions.
+- Seek while a crossfade is active; confirm the outgoing track seeks on its own
+  timeline and the overlap is cancelled cleanly.
+- Remove or clear the incoming queue entry during a crossfade; confirm the
+  outgoing track continues near its current position. Repeat with playlist
+  replacement and track/artist deletion.
+- Switch libraries, stop, skip and shut down during a crossfade; confirm no
+  stale transition or old incoming audio survives.
+
+Compressed format transitions:
+
+- Play MP3 (LAME-tagged and untagged), AAC/ADTS, MP4/M4A with and without a
+  gapless edit list, Ogg Vorbis and Opus through real devices.
+- Confirm configured crossfade enters the overlap on compressed formats and
+  that gapless handoffs do not insert avoidable silence where authoritative
+  timing metadata exists.
+- Confirm ADTS AAC and untagged/unsupported-edit-list files remain playable and
+  are described as untrimmed/not sample-accurate rather than falsely gapless.
+- Listen across track boundaries for encoder-delay ticks, truncation and
+  padding; record the encoder/container versions used.
+
+Persistence and decoder recovery:
+
+- Upgrade a schema-1 canonical library containing a playlist; confirm playlist
+  identity, name, order and file content survive and reopening is clean.
+- Exercise malformed WAV and FLAC headers on the target OS; confirm typed
+  playback errors without crash or runaway allocation.
+- Exercise cleanup recovery on copies with live artwork, lyrics, playlists and
+  ratings; confirm no referenced resource is deleted.
+
+Native filesystems and large files:
+
+- Repeat the above on Windows and macOS filesystems, including real audio
+  devices and long compressed tracks, and compare against the documented
+  limitations rather than the null backend.
+
 ## Optional future enhancements
 
 - Configurable TUI keybindings.
