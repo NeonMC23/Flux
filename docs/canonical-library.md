@@ -2077,6 +2077,18 @@ that the worker completed.
 
 ### Measured performance
 
+M39 adds the reproducible `flux-bench` synthetic harness and records
+10k/50k/100k-track baselines and after measurements in
+[`m39-performance.md`](m39-performance.md) with raw JSON under
+[`evidence/m39/`](evidence/m39/). Canonical opens now validate symlink prefixes
+once per open and read independent entity files with bounded deterministic
+workers; single-entity mutations update in-memory state after the durable
+commit rather than reopening every entity file; portable reconciliation uses
+lazy segment estimates and indexed relocation candidates; Controller lookups
+and search keys are rebuilt with the snapshot. Canonical catalogue/ratings
+writes use compact JSON (schema unchanged); existing pretty JSON remains fully
+readable.
+
 M10 uses the same temporary release-mode harness at `b774414` (M9) and the M10
 head, on the same Fedora 44 x86_64 host, `CARGO_TARGET_DIR`, warm filesystem and
 generated 44.1 kHz mono WAV fixtures. The probe seeds a canonical library with

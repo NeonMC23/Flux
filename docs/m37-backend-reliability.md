@@ -137,9 +137,12 @@ these tests and remain manual backlog items in
    shared baseline and preflight policy, TUI cache/event invalidation, uniform
    sidecar symlink policy, and library identity in queue/history are addressed
    in [`m38-import-integrity.md`](m38-import-integrity.md).
-2. **Scale/performance:** benchmark large libraries, add indexes and incremental
-   canonical state, and move long import/GC work off the UI thread without
-   weakening transaction guarantees.
+2. **Scale/performance (completed in M39):** reproducible 10k/50k/100k
+   synthetic benchmarks, indexed lookup/search/import/reconciliation paths,
+   incremental single-entity canonical updates and retained synchronous
+   publication boundaries are documented in
+   [`m39-performance.md`](m39-performance.md). Moving long import/GC work off
+   the UI thread remains a next priority.
 3. **Remaining hardening:** backup byte-budget/restore UX, optional
    pre-journal-safety diagnostics, and any recovery issues reproduced by
    physical/native validation.

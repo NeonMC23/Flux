@@ -364,6 +364,26 @@ Queue/history identity:
   preserved file; perform partial backup restoration and confirm IDs from the
   other library are never attached.
 
+### M39 scale and performance manual checks
+
+These checks are not executed by the deterministic suite. See
+[`m39-performance.md`](m39-performance.md) for the harness, baseline and
+measured results.
+
+- Generate or open a large local library (10k+ tracks), start the GUI and TUI,
+  and observe startup, scrolling, search typing, sorting/filtering, rating and
+  metadata edits, playlist edits, import review/publication and backup restore
+  responsiveness. Compare with and without page cache where practical.
+- Observe process RSS and temporary disk use while scrolling large views,
+  opening search, importing a batch and running portable reconciliation; confirm
+  memory returns to a bounded steady state after transient row/sort/import
+  buffers are released.
+- Confirm index/search/cache updates after import, metadata edit, deletion,
+  library switch, recovery/reopen and backup restore in both frontends.
+- Run the benchmark harness on the target native filesystem/CPU and record
+  load/background conditions; do not treat the tmpfs/shared-host numbers as
+  native-platform thresholds.
+
 ## Optional future enhancements
 
 - Configurable TUI keybindings.

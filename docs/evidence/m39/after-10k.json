@@ -1,0 +1,437 @@
+[
+  {
+    "tracks": 10000,
+    "artists": 100,
+    "albums": 1000,
+    "playlists": 10,
+    "repeats": 3,
+    "portable": true,
+    "environment": {
+      "os": "linux",
+      "arch": "x86_64",
+      "logical_cpus": 12,
+      "rustc": "rustc 1.99.1 (captured at build)",
+      "profile": "release",
+      "workdir": "/tmp/flux-m39-final-10k-b/canonical-10000"
+    },
+    "fixture_generation_ms": 47.208104,
+    "peak_rss_kib": 54900,
+    "rss_after_kib": 54900,
+    "operations": {
+      "canonical_backup_prune": {
+        "n": 1,
+        "min_ms": 0.113293,
+        "median_ms": 0.113293,
+        "p95_ms": 0.113293,
+        "max_ms": 0.113293,
+        "mean_ms": 0.113293,
+        "samples_ms": [
+          0.113293
+        ]
+      },
+      "canonical_backup_restore": {
+        "n": 1,
+        "min_ms": 133.296455,
+        "median_ms": 133.296455,
+        "p95_ms": 133.296455,
+        "max_ms": 133.296455,
+        "mean_ms": 133.296455,
+        "samples_ms": [
+          133.296455
+        ],
+        "note": "restored generation 17; 5 generation snapshot(s) present"
+      },
+      "canonical_metadata_update_single": {
+        "n": 3,
+        "min_ms": 7.876391,
+        "median_ms": 8.031705,
+        "p95_ms": 8.929001000000001,
+        "max_ms": 8.929001000000001,
+        "mean_ms": 8.279032333333333,
+        "samples_ms": [
+          7.876391,
+          8.031705,
+          8.929001000000001
+        ]
+      },
+      "canonical_open_first_after_generation": {
+        "n": 1,
+        "min_ms": 170.333703,
+        "median_ms": 170.333703,
+        "p95_ms": 170.333703,
+        "max_ms": 170.333703,
+        "mean_ms": 170.333703,
+        "samples_ms": [
+          170.333703
+        ],
+        "note": "single first open on the freshly generated fixture; page cache is warm"
+      },
+      "canonical_open_reopen": {
+        "n": 3,
+        "min_ms": 118.129136,
+        "median_ms": 124.609177,
+        "p95_ms": 163.659233,
+        "max_ms": 163.659233,
+        "mean_ms": 135.4658486666667,
+        "samples_ms": [
+          118.129136,
+          124.609177,
+          163.659233
+        ]
+      },
+      "canonical_playlist_create": {
+        "n": 3,
+        "min_ms": 6.996156,
+        "median_ms": 7.250223,
+        "p95_ms": 7.656431,
+        "max_ms": 7.656431,
+        "mean_ms": 7.300936666666668,
+        "samples_ms": [
+          6.996156,
+          7.250223,
+          7.656431
+        ]
+      },
+      "canonical_playlist_delete": {
+        "n": 1,
+        "min_ms": 9.585306,
+        "median_ms": 9.585306,
+        "p95_ms": 9.585306,
+        "max_ms": 9.585306,
+        "mean_ms": 9.585306,
+        "samples_ms": [
+          9.585306
+        ]
+      },
+      "canonical_playlist_edit": {
+        "n": 3,
+        "min_ms": 7.04366,
+        "median_ms": 7.331561000000001,
+        "p95_ms": 7.442556000000001,
+        "max_ms": 7.442556000000001,
+        "mean_ms": 7.272592333333333,
+        "samples_ms": [
+          7.04366,
+          7.331561000000001,
+          7.442556000000001
+        ]
+      },
+      "canonical_rating_batch_100": {
+        "n": 2,
+        "min_ms": 8.030083000000001,
+        "median_ms": 8.3022425,
+        "p95_ms": 8.574402,
+        "max_ms": 8.574402,
+        "mean_ms": 8.3022425,
+        "samples_ms": [
+          8.030083000000001,
+          8.574402
+        ]
+      },
+      "canonical_rating_update": {
+        "n": 3,
+        "min_ms": 7.699568999999999,
+        "median_ms": 7.717537,
+        "p95_ms": 9.375088,
+        "max_ms": 9.375088,
+        "mean_ms": 8.264064666666668,
+        "samples_ms": [
+          7.699568999999999,
+          7.717537,
+          9.375088
+        ]
+      },
+      "canonical_runtime_library_reconstruct": {
+        "n": 3,
+        "min_ms": 5.273647,
+        "median_ms": 6.137874,
+        "p95_ms": 6.839411999999999,
+        "max_ms": 6.839411999999999,
+        "mean_ms": 6.083644333333333,
+        "samples_ms": [
+          5.273647,
+          6.137874,
+          6.839411999999999
+        ]
+      },
+      "controller_open": {
+        "n": 1,
+        "min_ms": 125.77698300000002,
+        "median_ms": 125.77698300000002,
+        "p95_ms": 125.77698300000002,
+        "max_ms": 125.77698300000002,
+        "mean_ms": 125.77698300000002,
+        "samples_ms": [
+          125.77698300000002
+        ],
+        "note": "includes canonical open plus runtime snapshot, queue/history load and lock"
+      },
+      "controller_rating_lookup_500": {
+        "n": 3,
+        "min_ms": 0.0167,
+        "median_ms": 0.021879,
+        "p95_ms": 0.03661,
+        "max_ms": 0.03661,
+        "mean_ms": 0.025063000000000002,
+        "samples_ms": [
+          0.0167,
+          0.021879,
+          0.03661
+        ]
+      },
+      "controller_track_lookup_500": {
+        "n": 3,
+        "min_ms": 0.009453000000000001,
+        "median_ms": 0.010087,
+        "p95_ms": 0.095424,
+        "max_ms": 0.095424,
+        "mean_ms": 0.03832133333333333,
+        "samples_ms": [
+          0.009453000000000001,
+          0.010087,
+          0.095424
+        ]
+      },
+      "controller_visible_slice_50": {
+        "n": 5,
+        "min_ms": 0.000018,
+        "median_ms": 0.00002,
+        "p95_ms": 0.000052000000000000004,
+        "max_ms": 0.000052000000000000004,
+        "mean_ms": 0.0000264,
+        "samples_ms": [
+          0.000018,
+          0.000019,
+          0.00002,
+          0.000023,
+          0.000052000000000000004
+        ]
+      },
+      "import_apply_50_publication": {
+        "n": 1,
+        "min_ms": 162.631191,
+        "median_ms": 162.631191,
+        "p95_ms": 162.631191,
+        "max_ms": 162.631191,
+        "mean_ms": 162.631191,
+        "samples_ms": [
+          162.631191
+        ],
+        "note": "synchronous canonical transaction + in-memory refresh"
+      },
+      "import_plan_50_over_existing": {
+        "n": 1,
+        "min_ms": 128.135008,
+        "median_ms": 128.135008,
+        "p95_ms": 128.135008,
+        "max_ms": 128.135008,
+        "mean_ms": 128.135008,
+        "samples_ms": [
+          128.135008
+        ],
+        "note": "includes request snapshot construction over the existing library"
+      },
+      "import_prepare_files_50": {
+        "n": 1,
+        "min_ms": 0.313519,
+        "median_ms": 0.313519,
+        "p95_ms": 0.313519,
+        "max_ms": 0.313519,
+        "mean_ms": 0.313519,
+        "samples_ms": [
+          0.313519
+        ]
+      },
+      "portable_fixture_generation": {
+        "n": 1,
+        "min_ms": 67.105705,
+        "median_ms": 67.105705,
+        "p95_ms": 67.105705,
+        "max_ms": 67.105705,
+        "mean_ms": 67.105705,
+        "samples_ms": [
+          67.105705
+        ],
+        "note": "fixture setup only; not a production operation"
+      },
+      "portable_open": {
+        "n": 3,
+        "min_ms": 21.284129999999998,
+        "median_ms": 23.103341999999998,
+        "p95_ms": 24.733002,
+        "max_ms": 24.733002,
+        "mean_ms": 23.040158,
+        "samples_ms": [
+          21.284129999999998,
+          23.103341999999998,
+          24.733002
+        ]
+      },
+      "portable_reconcile_all_current": {
+        "n": 3,
+        "min_ms": 8.723427000000001,
+        "median_ms": 8.980909,
+        "p95_ms": 9.142368,
+        "max_ms": 9.142368,
+        "mean_ms": 8.948901333333334,
+        "samples_ms": [
+          8.723427000000001,
+          8.980909,
+          9.142368
+        ]
+      },
+      "portable_reconcile_missing_candidate_walk": {
+        "n": 1,
+        "min_ms": 29.207678,
+        "median_ms": 29.207678,
+        "p95_ms": 29.207678,
+        "max_ms": 29.207678,
+        "mean_ms": 29.207678,
+        "samples_ms": [
+          29.207678
+        ]
+      },
+      "portable_reconcile_refresh_all_fingerprints": {
+        "n": 1,
+        "min_ms": 10.851035,
+        "median_ms": 10.851035,
+        "p95_ms": 10.851035,
+        "max_ms": 10.851035,
+        "mean_ms": 10.851035,
+        "samples_ms": [
+          10.851035
+        ]
+      },
+      "portable_refresh_runtime_library": {
+        "n": 3,
+        "min_ms": 5.878392,
+        "median_ms": 6.119596,
+        "p95_ms": 6.818425,
+        "max_ms": 6.818425,
+        "mean_ms": 6.272137666666667,
+        "samples_ms": [
+          5.878392,
+          6.119596,
+          6.818425
+        ]
+      },
+      "search_albums": {
+        "n": 3,
+        "min_ms": 0.22060100000000002,
+        "median_ms": 0.23172399999999999,
+        "p95_ms": 0.381328,
+        "max_ms": 0.381328,
+        "mean_ms": 0.27788433333333334,
+        "samples_ms": [
+          0.22060100000000002,
+          0.23172399999999999,
+          0.381328
+        ]
+      },
+      "search_artists": {
+        "n": 3,
+        "min_ms": 0.011193999999999999,
+        "median_ms": 0.013716,
+        "p95_ms": 0.028985,
+        "max_ms": 0.028985,
+        "mean_ms": 0.017965,
+        "samples_ms": [
+          0.011193999999999999,
+          0.013716,
+          0.028985
+        ]
+      },
+      "search_common_echoes": {
+        "n": 3,
+        "min_ms": 0.574793,
+        "median_ms": 0.633146,
+        "p95_ms": 0.63594,
+        "max_ms": 0.63594,
+        "mean_ms": 0.6146263333333334,
+        "samples_ms": [
+          0.574793,
+          0.633146,
+          0.63594
+        ]
+      },
+      "search_common_midnight": {
+        "n": 3,
+        "min_ms": 0.6282399999999999,
+        "median_ms": 0.664359,
+        "p95_ms": 0.82356,
+        "max_ms": 0.82356,
+        "mean_ms": 0.7053863333333333,
+        "samples_ms": [
+          0.6282399999999999,
+          0.664359,
+          0.82356
+        ]
+      },
+      "search_no_match": {
+        "n": 3,
+        "min_ms": 0.38555399999999995,
+        "median_ms": 0.39538399999999996,
+        "p95_ms": 0.395515,
+        "max_ms": 0.395515,
+        "mean_ms": 0.39215099999999997,
+        "samples_ms": [
+          0.38555399999999995,
+          0.39538399999999996,
+          0.395515
+        ]
+      },
+      "search_rare_track_id": {
+        "n": 3,
+        "min_ms": 0.585218,
+        "median_ms": 0.586338,
+        "p95_ms": 0.613592,
+        "max_ms": 0.613592,
+        "mean_ms": 0.5950493333333333,
+        "samples_ms": [
+          0.585218,
+          0.586338,
+          0.613592
+        ]
+      },
+      "smart_favorites": {
+        "n": 3,
+        "min_ms": 0.24188700000000002,
+        "median_ms": 0.242818,
+        "p95_ms": 0.327068,
+        "max_ms": 0.327068,
+        "mean_ms": 0.270591,
+        "samples_ms": [
+          0.24188700000000002,
+          0.242818,
+          0.327068
+        ]
+      },
+      "smart_no_artwork": {
+        "n": 3,
+        "min_ms": 1.096812,
+        "median_ms": 1.198176,
+        "p95_ms": 1.3840860000000001,
+        "max_ms": 1.3840860000000001,
+        "mean_ms": 1.226358,
+        "samples_ms": [
+          1.096812,
+          1.198176,
+          1.3840860000000001
+        ]
+      },
+      "smart_recently_added_sort": {
+        "n": 3,
+        "min_ms": 0.679908,
+        "median_ms": 0.95369,
+        "p95_ms": 1.006381,
+        "max_ms": 1.006381,
+        "mean_ms": 0.8799930000000001,
+        "samples_ms": [
+          0.679908,
+          0.95369,
+          1.006381
+        ]
+      }
+    }
+  }
+]
