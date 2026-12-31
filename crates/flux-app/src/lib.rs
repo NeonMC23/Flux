@@ -2036,8 +2036,8 @@ impl Controller {
         let queue_store = library_lock
             .as_ref()
             .map(|lock| QueueStore::new(legacy_queue_path(lock.identity())));
-        let (queue, queue_auto_library, queue_write_protected, queue_error) =
-            load_queue(queue_store.as_ref(), &library, !write_protected);
+        let (queue, queue_auto_library, queue_write_protected, queue_error, _restored_playback) =
+            load_queue(queue_store.as_ref(), &library, !write_protected, None);
         let mut controller = Self::assemble(
             engine,
             audio,
@@ -2096,9 +2096,18 @@ impl Controller {
     ) -> Result<Self, PortableOpenError> {
         let (root, lock, opened, library, skipped) = open_portable_candidate(library_root)?;
         let recovery = opened.recovery;
+        let binding = LibraryBinding {
+            library_id: opened.store.library_id().to_owned(),
+            created_unix_ms: opened.store.created_unix_ms(),
+        };
         let queue_store = Some(QueueStore::new(portable_queue_path(&root)));
-        let (queue, queue_auto_library, queue_write_protected, queue_error) =
-            load_queue(queue_store.as_ref(), &library, recovery.is_none());
+        let (queue, queue_auto_library, queue_write_protected, queue_error, _restored_playback) =
+            load_queue(
+                queue_store.as_ref(),
+                &library,
+                recovery.is_none(),
+                Some(&binding),
+            );
 
         let mut controller = Self::assemble(
             engine,
@@ -2142,16 +2151,16 @@ impl Controller {
         let lock = LibraryLock::acquire_portable_root(&root)?;
         let store = CanonicalLibrary::open(&root)?;
         let library = store.runtime_library();
+        let binding = LibraryBinding {
+            library_id: store.library_id().to_owned(),
+            created_unix_ms: store.created_unix_ms(),
+        };
         let queue_store = Some(QueueStore::new(canonical_queue_path(&root)));
-        let (queue, queue_auto_library, queue_write_protected, queue_error) =
-            load_queue(queue_store.as_ref(), &library, true);
-        let restored_playback = queue_store
-            .as_ref()
-            .and_then(|store| store.load().ok().flatten())
-            .and_then(|loaded| loaded.playback);
+        let (queue, queue_auto_library, queue_write_protected, queue_error, restored_playback) =
+            load_queue(queue_store.as_ref(), &library, true, Some(&binding));
         let history_store = Some(PlaybackHistoryStore::new(canonical_history_path(&root)));
         let (playback_history, history_write_protected, history_error) =
-            load_history(history_store.as_ref());
+            load_history(history_store.as_ref(), Some(&binding));
         let mut controller = Self::assemble(
             engine,
             audio,
@@ -4627,16 +4636,16 @@ impl Controller {
             err
         })?;
         let library = store.runtime_library();
+        let binding = LibraryBinding {
+            library_id: store.library_id().to_owned(),
+            created_unix_ms: store.created_unix_ms(),
+        };
         let queue_store = Some(QueueStore::new(canonical_queue_path(&root)));
-        let (queue, queue_auto_library, queue_write_protected, queue_error) =
-            load_queue(queue_store.as_ref(), &library, true);
-        let restored_playback = queue_store
-            .as_ref()
-            .and_then(|store| store.load().ok().flatten())
-            .and_then(|loaded| loaded.playback);
+        let (queue, queue_auto_library, queue_write_protected, queue_error, restored_playback) =
+            load_queue(queue_store.as_ref(), &library, true, Some(&binding));
         let history_store = Some(PlaybackHistoryStore::new(canonical_history_path(&root)));
         let (playback_history, history_write_protected, history_error) =
-            load_history(history_store.as_ref());
+            load_history(history_store.as_ref(), Some(&binding));
         self.install_library(LibrarySeed {
             library,
             storage: StorageBackend::Canonical { root: root.clone() },
@@ -4764,9 +4773,18 @@ impl Controller {
             }
         };
         let recovery = opened.recovery;
+        let binding = LibraryBinding {
+            library_id: opened.store.library_id().to_owned(),
+            created_unix_ms: opened.store.created_unix_ms(),
+        };
         let queue_store = Some(QueueStore::new(portable_queue_path(&root)));
-        let (queue, queue_auto_library, queue_write_protected, queue_error) =
-            load_queue(queue_store.as_ref(), &library, recovery.is_none());
+        let (queue, queue_auto_library, queue_write_protected, queue_error, _restored_playback) =
+            load_queue(
+                queue_store.as_ref(),
+                &library,
+                recovery.is_none(),
+                Some(&binding),
+            );
         self.install_library(LibrarySeed {
             library,
             storage: StorageBackend::Portable { root: root.clone() },
@@ -4916,8 +4934,8 @@ impl Controller {
         let queue_store = candidate_lock
             .as_ref()
             .map(|lock| QueueStore::new(legacy_queue_path(lock.identity())));
-        let (queue, queue_auto_library, queue_write_protected, queue_error) =
-            load_queue(queue_store.as_ref(), &library, true);
+        let (queue, queue_auto_library, queue_write_protected, queue_error, _restored_playback) =
+            load_queue(queue_store.as_ref(), &library, true, None);
         let shown = index_path
             .as_ref()
             .map(|path| format!(" at {}", path.display()))
@@ -7847,19 +7865,43 @@ impl Controller {
         }
     }
 
+    fn active_library_binding(&self) -> Option<LibraryBinding> {
+        match &self.storage {
+            StorageBackend::Canonical { .. } => {
+                self.canonical_store.as_ref().map(|store| LibraryBinding {
+                    library_id: store.library_id().to_owned(),
+                    created_unix_ms: store.created_unix_ms(),
+                })
+            }
+            StorageBackend::Portable { .. } => {
+                self.portable_store.as_ref().map(|store| LibraryBinding {
+                    library_id: store.library_id().to_owned(),
+                    created_unix_ms: store.created_unix_ms(),
+                })
+            }
+            StorageBackend::Legacy { .. } => None,
+        }
+    }
+
     fn try_persist_history(&mut self) -> Option<String> {
         if self.shutdown || self.history_write_protected {
             return None;
         }
+        let library_id = self
+            .active_library_binding()
+            .map(|binding| binding.library_id);
         let Some(store) = &self.history_store else {
             return None;
         };
-        store.save(&self.playback_history).err().map(|error| {
-            format!(
-                "Could not save playback history ({}): {error}. The in-memory history remains available.",
-                store.path().display()
-            )
-        })
+        store
+            .save_with_library(&self.playback_history, library_id.as_deref())
+            .err()
+            .map(|error| {
+                format!(
+                    "Could not save playback history ({}): {error}. The in-memory history remains available.",
+                    store.path().display()
+                )
+            })
     }
 
     /// Updates the meaningful-play accumulator from the actual engine clock.
@@ -8369,8 +8411,15 @@ impl Controller {
             was_playing: self.player.state() == PlaybackState::Playing,
             position_ms,
         };
-        let result =
-            store.save_with_state(self.player.queue(), self.queue_auto_library, Some(playback));
+        let library_id = self
+            .active_library_binding()
+            .map(|binding| binding.library_id);
+        let result = store.save_with_state_for_library(
+            self.player.queue(),
+            self.queue_auto_library,
+            Some(playback),
+            library_id.as_deref(),
+        );
         if let Err(error) = result {
             let message = format!(
                 "Could not save the playback queue ({}): {error}. \
@@ -9417,12 +9466,69 @@ fn canonical_history_path(root: &Path) -> PathBuf {
     root.join("history.flux")
 }
 
-fn load_history(store: Option<&PlaybackHistoryStore>) -> (PlaybackHistory, bool, Option<String>) {
+#[derive(Debug, Clone)]
+struct LibraryBinding {
+    library_id: String,
+    created_unix_ms: u64,
+}
+
+fn file_modified_unix_ms(path: &Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
+/// Legacy schema-1 persistence files had no library identity. They are only
+/// migrated when the file did not predate the current library incarnation;
+/// otherwise they are preserved and reported instead of being attached to a
+/// possibly unrelated recreated library.
+fn legacy_identity_can_migrate(path: &Path, binding: &LibraryBinding) -> Result<(), String> {
+    let modified = file_modified_unix_ms(path).ok_or_else(|| {
+        "file modification time is unavailable; library identity cannot be established".to_owned()
+    })?;
+    if modified.saturating_add(1_000) < binding.created_unix_ms {
+        return Err(format!(
+            "the unbound legacy file predates the current library creation time ({modified} < {})",
+            binding.created_unix_ms
+        ));
+    }
+    Ok(())
+}
+
+fn load_history(
+    store: Option<&PlaybackHistoryStore>,
+    binding: Option<&LibraryBinding>,
+) -> (PlaybackHistory, bool, Option<String>) {
     let Some(store) = store else {
         return (PlaybackHistory::default(), false, None);
     };
-    match store.load() {
-        Ok(Some(history)) => (history, false, None),
+    match store.load_with_identity() {
+        Ok(Some(loaded)) => {
+            let identity_ok = match (loaded.library_id.as_deref(), binding) {
+                (Some(stored), Some(binding)) if stored == binding.library_id => Ok(()),
+                (Some(stored), Some(binding)) => Err(format!(
+                    "history belongs to library {stored}, not active library {}",
+                    binding.library_id
+                )),
+                (None, Some(binding)) => legacy_identity_can_migrate(store.path(), binding),
+                _ => Ok(()),
+            };
+            match identity_ok {
+                Ok(()) => (loaded.history, false, None),
+                Err(reason) => (
+                    PlaybackHistory::default(),
+                    true,
+                    Some(format!(
+                        "Could not attach playback history ({}) to this library: {reason}. The file is preserved and history writes are disabled this session.",
+                        store.path().display()
+                    )),
+                ),
+            }
+        }
         Ok(None) => (PlaybackHistory::default(), false, None),
         Err(error) => (
             PlaybackHistory::default(),
@@ -9450,12 +9556,41 @@ fn load_queue(
     store: Option<&QueueStore>,
     library: &Library,
     filter_stale_tracks: bool,
-) -> (Queue, bool, bool, Option<String>) {
+    binding: Option<&LibraryBinding>,
+) -> (
+    Queue,
+    bool,
+    bool,
+    Option<String>,
+    Option<flux_library::PersistedPlaybackState>,
+) {
     let Some(store) = store else {
-        return (default_queue(library), true, false, None);
+        return (default_queue(library), true, false, None, None);
     };
     match store.load() {
         Ok(Some(loaded)) => {
+            let identity_ok = match (loaded.library_id.as_deref(), binding) {
+                (Some(stored), Some(binding)) if stored == binding.library_id => Ok(()),
+                (Some(stored), Some(binding)) => Err(format!(
+                    "queue belongs to library {stored}, not active library {}",
+                    binding.library_id
+                )),
+                (None, Some(binding)) => legacy_identity_can_migrate(store.path(), binding),
+                _ => Ok(()),
+            };
+            if let Err(reason) = identity_ok {
+                return (
+                    default_queue(library),
+                    true,
+                    true,
+                    Some(format!(
+                        "Could not attach the saved playback queue ({}) to this library: {reason}. \
+                         The queue file is preserved; queue changes will not be saved during this session.",
+                        store.path().display()
+                    )),
+                    None,
+                );
+            }
             let (queue, dropped) = if filter_stale_tracks {
                 filter_queue_for_library(loaded.queue, library)
             } else {
@@ -9467,9 +9602,9 @@ fn load_queue(
                     if dropped == 1 { "y" } else { "ies" }
                 )
             });
-            (queue, loaded.auto_library, false, warning)
+            (queue, loaded.auto_library, false, warning, loaded.playback)
         }
-        Ok(None) => (default_queue(library), true, false, None),
+        Ok(None) => (default_queue(library), true, false, None, None),
         Err(error) => (
             default_queue(library),
             true,
@@ -9480,6 +9615,7 @@ fn load_queue(
                  during this session.",
                 store.path().display()
             )),
+            None,
         ),
     }
 }
@@ -15808,6 +15944,175 @@ mod tests {
             fs::read(&history_path).expect("history preserved"),
             malformed,
             "reopen, explicit save, or shutdown overwrote malformed history"
+        );
+    }
+
+    #[test]
+    fn queue_and_history_bind_to_library_identity_and_reject_mismatch() {
+        let dir = TempDir::new("queue-history-library-identity");
+        let root = dir.path().join("FluxLibrary");
+        create_canonical_library(&root).expect("create canonical library");
+        let (mut controller, _control) = boot_canonical_at(&root);
+        controller.persist_queue();
+        controller.persist_history();
+        controller.shutdown();
+
+        let library_id = {
+            let catalog: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join("catalog.flux")).expect("catalog"))
+                    .expect("catalog json");
+            catalog["library_id"]
+                .as_str()
+                .expect("library id")
+                .to_owned()
+        };
+        let queue_path = root.join("queue.flux");
+        let history_path = root.join("history.flux");
+        let mut bound_history = flux_library::PlaybackHistory::default();
+        bound_history.record(TrackId::new(1), 123);
+        flux_library::PlaybackHistoryStore::new(&history_path)
+            .save_with_library(&bound_history, Some(&library_id))
+            .expect("bound history fixture");
+        for path in [&queue_path, &history_path] {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).expect("persisted state"))
+                    .expect("persisted json");
+            assert_eq!(value["version"], serde_json::json!(2));
+            assert_eq!(value["library_id"].as_str(), Some(library_id.as_str()));
+            value["library_id"] = serde_json::json!("another-library-0000000000000000");
+            fs::write(path, serde_json::to_vec_pretty(&value).expect("bytes"))
+                .expect("tamper identity");
+        }
+        let queue_before = fs::read(&queue_path).expect("queue bytes");
+        let history_before = fs::read(&history_path).expect("history bytes");
+
+        let (mut reopened, _control) = boot_canonical_at(&root);
+        assert!(reopened.queue_write_protected);
+        assert!(reopened.history_write_protected);
+        assert!(
+            reopened.playback_history().is_empty(),
+            "history IDs from another library must not attach to this library"
+        );
+        let errors: Vec<String> = reopened
+            .poll()
+            .into_iter()
+            .filter_map(|event| match event {
+                ControllerEvent::Error(message) => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            errors
+                .iter()
+                .any(|message| message.contains("queue belongs to library")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|message| message.contains("history belongs to library")),
+            "{errors:?}"
+        );
+        reopened.persist_queue();
+        reopened.persist_history();
+        reopened.shutdown();
+        assert_eq!(
+            fs::read(&queue_path).expect("queue preserved"),
+            queue_before,
+            "mismatched queue must not be overwritten"
+        );
+        assert_eq!(
+            fs::read(&history_path).expect("history preserved"),
+            history_before,
+            "mismatched history must not be overwritten"
+        );
+    }
+
+    #[test]
+    fn unbound_legacy_queue_and_history_migrate_only_when_not_older_than_library() {
+        let dir = TempDir::new("queue-history-legacy-migration");
+        let root = dir.path().join("FluxLibrary");
+        create_canonical_library(&root).expect("create canonical library");
+        let queue_path = root.join("queue.flux");
+        let history_path = root.join("history.flux");
+        QueueStore::new(&queue_path)
+            .save(&Queue::new(), false)
+            .expect("unbound queue fixture");
+        flux_library::PlaybackHistoryStore::new(&history_path)
+            .save(&flux_library::PlaybackHistory::default())
+            .expect("unbound history fixture");
+
+        let (mut migrated, _control) = boot_canonical_at(&root);
+        assert!(!migrated.queue_write_protected);
+        assert!(!migrated.history_write_protected);
+        migrated.persist_queue();
+        migrated.persist_history();
+        let library_id = {
+            let catalog: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join("catalog.flux")).expect("catalog"))
+                    .expect("catalog json");
+            catalog["library_id"]
+                .as_str()
+                .expect("library id")
+                .to_owned()
+        };
+        for path in [&queue_path, &history_path] {
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).expect("migrated state"))
+                    .expect("migrated json");
+            assert_eq!(
+                value["library_id"].as_str(),
+                Some(library_id.as_str()),
+                "next save binds legacy data to the current library"
+            );
+        }
+        migrated.shutdown();
+
+        // A copied unbound file whose mtime predates this library incarnation
+        // must be preserved and reported rather than silently attached.
+        let stale_dir = TempDir::new("queue-history-legacy-stale");
+        let stale_root = stale_dir.path().join("FluxLibrary");
+        create_canonical_library(&stale_root).expect("create recreated library");
+        let created = {
+            let manifest: serde_json::Value = serde_json::from_slice(
+                &fs::read(stale_root.join("library.flux")).expect("manifest"),
+            )
+            .expect("manifest json");
+            manifest["created_unix_ms"].as_u64().expect("created time")
+        };
+        let stale_queue = stale_root.join("queue.flux");
+        let stale_history = stale_root.join("history.flux");
+        QueueStore::new(&stale_queue)
+            .save(&Queue::new(), false)
+            .expect("stale queue fixture");
+        flux_library::PlaybackHistoryStore::new(&stale_history)
+            .save(&flux_library::PlaybackHistory::default())
+            .expect("stale history fixture");
+        let old_time =
+            std::time::UNIX_EPOCH + Duration::from_millis(created.saturating_sub(10_000));
+        for path in [&stale_queue, &stale_history] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("open fixture")
+                .set_modified(old_time)
+                .expect("set old mtime");
+        }
+        let queue_before = fs::read(&stale_queue).expect("queue bytes");
+        let history_before = fs::read(&stale_history).expect("history bytes");
+        let (mut reopened, _control) = boot_canonical_at(&stale_root);
+        assert!(reopened.queue_write_protected);
+        assert!(reopened.history_write_protected);
+        reopened.persist_queue();
+        reopened.persist_history();
+        reopened.shutdown();
+        assert_eq!(
+            fs::read(&stale_queue).expect("queue preserved"),
+            queue_before
+        );
+        assert_eq!(
+            fs::read(&stale_history).expect("history preserved"),
+            history_before
         );
     }
 

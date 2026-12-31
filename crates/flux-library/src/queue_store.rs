@@ -21,8 +21,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::write_atomic;
 
-/// The only queue-file schema version this build reads and writes.
-pub const QUEUE_SCHEMA_VERSION: u32 = 1;
+/// Queue-file schema version this build writes.
+pub const QUEUE_SCHEMA_VERSION: u32 = 2;
+/// Oldest queue-file schema still accepted for migration.
+pub const QUEUE_MIN_READABLE_SCHEMA_VERSION: u32 = 1;
 
 /// The result of loading a queue file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,9 @@ pub struct LoadedQueue {
     pub auto_library: bool,
     /// Last persisted playback mode and position, when present.
     pub playback: Option<PersistedPlaybackState>,
+    /// Library identity declared by schema 2; `None` for schema 1 or an
+    /// unbound compatibility file.
+    pub library_id: Option<String>,
 }
 
 /// Minimum playback state persisted with the queue.
@@ -86,11 +91,18 @@ impl QueueStore {
             Err(error) => return Err(QueueStoreError::Io(error)),
         };
         let file: QueueFile = serde_json::from_slice(&bytes).map_err(QueueStoreError::Malformed)?;
-        if file.version != QUEUE_SCHEMA_VERSION {
+        if !(QUEUE_MIN_READABLE_SCHEMA_VERSION..=QUEUE_SCHEMA_VERSION).contains(&file.version) {
             return Err(QueueStoreError::UnsupportedVersion {
                 found: file.version,
                 supported: QUEUE_SCHEMA_VERSION,
             });
+        }
+        if let Some(library_id) = file.library_id.as_deref()
+            && !valid_library_binding(library_id)
+        {
+            return Err(QueueStoreError::Invalid(
+                "library_id must be a non-empty printable identifier".to_owned(),
+            ));
         }
         let entries: Vec<QueueEntry> = file
             .entries
@@ -108,6 +120,7 @@ impl QueueStore {
             queue,
             auto_library: file.auto_library,
             playback,
+            library_id: file.library_id,
         }))
     }
 
@@ -128,8 +141,27 @@ impl QueueStore {
         auto_library: bool,
         playback: Option<PersistedPlaybackState>,
     ) -> Result<(), QueueStoreError> {
+        self.save_with_state_for_library(queue, auto_library, playback, None)
+    }
+
+    /// Atomically writes the queue with an explicit owning library identity.
+    pub fn save_with_state_for_library(
+        &self,
+        queue: &Queue,
+        auto_library: bool,
+        playback: Option<PersistedPlaybackState>,
+        library_id: Option<&str>,
+    ) -> Result<(), QueueStoreError> {
+        if let Some(library_id) = library_id
+            && !valid_library_binding(library_id)
+        {
+            return Err(QueueStoreError::Invalid(
+                "library_id must be a non-empty printable identifier".to_owned(),
+            ));
+        }
         let file = QueueFile {
             version: QUEUE_SCHEMA_VERSION,
+            library_id: library_id.map(str::to_owned),
             next_entry_id: queue.next_entry_id(),
             current_entry_id: queue.current_entry_id().map(QueueEntryId::get),
             auto_library,
@@ -154,6 +186,8 @@ impl QueueStore {
 #[derive(Debug, Serialize, Deserialize)]
 struct QueueFile {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    library_id: Option<String>,
     next_entry_id: u64,
     #[serde(default)]
     current_entry_id: Option<u64>,
@@ -164,6 +198,14 @@ struct QueueFile {
     entries: Vec<QueueEntryRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     playback: Option<PersistedPlaybackRecord>,
+}
+
+fn valid_library_binding(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -332,6 +374,35 @@ mod tests {
         .expect("old fixture");
         let old = store.load().expect("old load").expect("exists");
         assert_eq!(old.playback, None);
+    }
+
+    #[test]
+    fn library_identity_round_trips_and_unbound_v1_remains_readable() {
+        let dir = TempDir::new("queue-library-identity");
+        let path = dir.path().join("queue.json");
+        let store = QueueStore::new(&path);
+        let queue = queue_with_duplicates();
+        store
+            .save_with_state_for_library(&queue, false, None, Some("library-a"))
+            .expect("bound save");
+        let loaded = store.load().expect("load").expect("exists");
+        assert_eq!(loaded.library_id.as_deref(), Some("library-a"));
+
+        fs::write(
+            &path,
+            r#"{"version":1,"next_entry_id":2,"current_entry_id":1,"entries":[{"id":1,"track_id":10}]}"#,
+        )
+        .expect("legacy fixture");
+        let legacy = store.load().expect("legacy loads").expect("exists");
+        assert_eq!(legacy.library_id, None);
+        assert_eq!(legacy.queue.len(), 1);
+
+        fs::write(
+            &path,
+            r#"{"version":2,"library_id":"bad id","next_entry_id":1,"current_entry_id":null,"entries":[]}"#,
+        )
+        .expect("invalid binding fixture");
+        assert!(store.load().is_err());
     }
 
     #[test]

@@ -533,6 +533,11 @@ impl CanonicalLibrary {
     pub fn library_id(&self) -> &str {
         &self.manifest.library_id
     }
+    /// Library creation time in Unix milliseconds.
+    #[must_use]
+    pub fn created_unix_ms(&self) -> u64 {
+        self.manifest.created_unix_ms
+    }
     /// Committed generation.
     #[must_use]
     pub fn generation(&self) -> u64 {

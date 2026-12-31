@@ -17,8 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::write_atomic;
 
-/// The only playback-history schema version this build reads and writes.
-pub const HISTORY_SCHEMA_VERSION: u32 = 1;
+/// Playback-history schema version this build writes.
+pub const HISTORY_SCHEMA_VERSION: u32 = 2;
+/// Oldest playback-history schema still accepted for migration.
+pub const HISTORY_MIN_READABLE_SCHEMA_VERSION: u32 = 1;
 
 const HISTORY_KIND: &str = "flux-playback-history";
 
@@ -140,6 +142,16 @@ impl From<std::io::Error> for PlaybackHistoryError {
     }
 }
 
+/// Validated persisted history plus its optional library binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedHistory {
+    /// Aggregated playback history.
+    pub history: PlaybackHistory,
+    /// Owning library identity declared by schema 2; `None` for schema 1 or
+    /// an unbound compatibility file.
+    pub library_id: Option<String>,
+}
+
 /// A versioned atomic history file at a caller-supplied path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackHistoryStore {
@@ -161,6 +173,11 @@ impl PlaybackHistoryStore {
 
     /// Loads history, or `None` when the file does not exist.
     pub fn load(&self) -> Result<Option<PlaybackHistory>, PlaybackHistoryError> {
+        Ok(self.load_with_identity()?.map(|loaded| loaded.history))
+    }
+
+    /// Loads history and any persisted library identity.
+    pub fn load_with_identity(&self) -> Result<Option<LoadedHistory>, PlaybackHistoryError> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -168,7 +185,7 @@ impl PlaybackHistoryStore {
         };
         let file: HistoryFile =
             serde_json::from_slice(&bytes).map_err(PlaybackHistoryError::Malformed)?;
-        if file.version != HISTORY_SCHEMA_VERSION {
+        if !(HISTORY_MIN_READABLE_SCHEMA_VERSION..=HISTORY_SCHEMA_VERSION).contains(&file.version) {
             return Err(PlaybackHistoryError::UnsupportedVersion {
                 found: file.version,
                 supported: HISTORY_SCHEMA_VERSION,
@@ -179,6 +196,13 @@ impl PlaybackHistoryStore {
                 "playback history declares kind {:?}, expected {HISTORY_KIND:?}",
                 file.kind
             )));
+        }
+        if let Some(library_id) = file.library_id.as_deref()
+            && !valid_library_binding(library_id)
+        {
+            return Err(PlaybackHistoryError::Invalid(
+                "library_id must be a non-empty printable identifier".to_owned(),
+            ));
         }
         let mut entries = BTreeMap::new();
         for entry in file.entries {
@@ -203,13 +227,33 @@ impl PlaybackHistoryStore {
                 )));
             }
         }
-        Ok(Some(PlaybackHistory { entries }))
+        Ok(Some(LoadedHistory {
+            history: PlaybackHistory { entries },
+            library_id: file.library_id,
+        }))
     }
 
     /// Atomically writes history, leaving the old file on failure.
     pub fn save(&self, history: &PlaybackHistory) -> Result<(), PlaybackHistoryError> {
+        self.save_with_library(history, None)
+    }
+
+    /// Atomically writes history with an explicit owning library identity.
+    pub fn save_with_library(
+        &self,
+        history: &PlaybackHistory,
+        library_id: Option<&str>,
+    ) -> Result<(), PlaybackHistoryError> {
+        if let Some(library_id) = library_id
+            && !valid_library_binding(library_id)
+        {
+            return Err(PlaybackHistoryError::Invalid(
+                "library_id must be a non-empty printable identifier".to_owned(),
+            ));
+        }
         let file = HistoryFile {
             version: HISTORY_SCHEMA_VERSION,
+            library_id: library_id.map(str::to_owned),
             kind: HISTORY_KIND.to_owned(),
             entries: history
                 .entries
@@ -228,9 +272,19 @@ impl PlaybackHistoryStore {
     }
 }
 
+fn valid_library_binding(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct HistoryFile {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    library_id: Option<String>,
     #[serde(default)]
     kind: String,
     entries: Vec<HistoryEntryRecord>,
@@ -408,6 +462,33 @@ mod tests {
         let loaded = store.load().expect("legacy load").expect("exists");
         assert_eq!(loaded.entry(TrackId::new(3)).expect("entry").play_count, 2);
         assert_eq!(fs::read(&path).expect("preserved"), legacy);
+    }
+
+    #[test]
+    fn library_identity_round_trips_and_unbound_v1_remains_readable() {
+        let dir = TempDir::new("history-library-identity");
+        let path = dir.path().join("history.flux");
+        let store = PlaybackHistoryStore::new(&path);
+        let mut history = PlaybackHistory::default();
+        history.record(TrackId::new(1), 123);
+        store
+            .save_with_library(&history, Some("library-a"))
+            .expect("bound save");
+        let loaded = store.load_with_identity().expect("load").expect("exists");
+        assert_eq!(loaded.library_id.as_deref(), Some("library-a"));
+        assert_eq!(loaded.history, history);
+
+        fs::write(
+            &path,
+            r#"{"version":1,"kind":"flux-playback-history","entries":[{"track_id":1,"play_count":1,"last_played_unix_ms":123}]}"#,
+        )
+        .expect("legacy fixture");
+        let legacy = store
+            .load_with_identity()
+            .expect("legacy loads")
+            .expect("exists");
+        assert_eq!(legacy.library_id, None);
+        assert_eq!(legacy.history.total_plays(), 1);
     }
 
     #[test]

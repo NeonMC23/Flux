@@ -72,7 +72,7 @@ pub use migrate::{
     MigrationReport, MigrationStage, PlannedRecord,
 };
 pub use playback_history::{
-    HISTORY_SCHEMA_VERSION, PlayHistoryEntry, PlaybackHistory, PlaybackHistoryError,
+    HISTORY_SCHEMA_VERSION, LoadedHistory, PlayHistoryEntry, PlaybackHistory, PlaybackHistoryError,
     PlaybackHistoryStore,
 };
 pub use portable::{

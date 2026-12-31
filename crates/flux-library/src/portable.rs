@@ -1908,6 +1908,12 @@ impl PortableStore {
         &self.library_id
     }
 
+    /// Library creation time in Unix milliseconds.
+    #[must_use]
+    pub fn created_unix_ms(&self) -> u64 {
+        self.created_unix_ms
+    }
+
     /// The committed catalogue generation (uncommitted edits do not
     /// advance it).
     #[must_use]
