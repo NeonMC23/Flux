@@ -982,6 +982,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "flux-bench"
+version = "0.1.0"
+dependencies = [
+ "flux-app",
+ "flux-audio",
+ "flux-core",
+ "flux-library",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "flux-core"
 version = "0.1.0"
 

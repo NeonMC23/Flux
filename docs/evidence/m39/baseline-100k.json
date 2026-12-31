@@ -1,0 +1,421 @@
+[
+  {
+    "tracks": 100000,
+    "artists": 400,
+    "albums": 10000,
+    "playlists": 100,
+    "repeats": 2,
+    "portable": true,
+    "environment": {
+      "os": "linux",
+      "arch": "x86_64",
+      "logical_cpus": 12,
+      "rustc": "rustc 1.99.1 (captured at build)",
+      "profile": "release",
+      "workdir": "/tmp/flux-m39-baseline-100k/canonical-100000"
+    },
+    "fixture_generation_ms": 1353.713016,
+    "operations": {
+      "canonical_backup_prune": {
+        "n": 1,
+        "min_ms": 3.8406,
+        "median_ms": 3.8406,
+        "p95_ms": 3.8406,
+        "max_ms": 3.8406,
+        "mean_ms": 3.8406,
+        "samples_ms": [
+          3.8406
+        ]
+      },
+      "canonical_backup_restore": {
+        "n": 1,
+        "min_ms": 14051.982915,
+        "median_ms": 14051.982915,
+        "p95_ms": 14051.982915,
+        "max_ms": 14051.982915,
+        "mean_ms": 14051.982915,
+        "samples_ms": [
+          14051.982915
+        ],
+        "note": "restored generation 13; 5 generation snapshot(s) present"
+      },
+      "canonical_metadata_update_single": {
+        "n": 2,
+        "min_ms": 6100.865489,
+        "median_ms": 6851.7099675,
+        "p95_ms": 7602.554446,
+        "max_ms": 7602.554446,
+        "mean_ms": 6851.7099675,
+        "samples_ms": [
+          6100.865489,
+          7602.554446
+        ]
+      },
+      "canonical_open_first_after_generation": {
+        "n": 1,
+        "min_ms": 4861.089716,
+        "median_ms": 4861.089716,
+        "p95_ms": 4861.089716,
+        "max_ms": 4861.089716,
+        "mean_ms": 4861.089716,
+        "samples_ms": [
+          4861.089716
+        ],
+        "note": "single first open on the freshly generated fixture; page cache is warm"
+      },
+      "canonical_open_reopen": {
+        "n": 2,
+        "min_ms": 4361.166405999999,
+        "median_ms": 5275.5054235,
+        "p95_ms": 6189.844441,
+        "max_ms": 6189.844441,
+        "mean_ms": 5275.5054235,
+        "samples_ms": [
+          4361.166405999999,
+          6189.844441
+        ]
+      },
+      "canonical_playlist_create": {
+        "n": 2,
+        "min_ms": 6526.817908,
+        "median_ms": 6917.424564,
+        "p95_ms": 7308.03122,
+        "max_ms": 7308.03122,
+        "mean_ms": 6917.424564,
+        "samples_ms": [
+          6526.817908,
+          7308.03122
+        ]
+      },
+      "canonical_playlist_delete": {
+        "n": 1,
+        "min_ms": 10968.793081,
+        "median_ms": 10968.793081,
+        "p95_ms": 10968.793081,
+        "max_ms": 10968.793081,
+        "mean_ms": 10968.793081,
+        "samples_ms": [
+          10968.793081
+        ]
+      },
+      "canonical_playlist_edit": {
+        "n": 2,
+        "min_ms": 8329.250836,
+        "median_ms": 8849.8819415,
+        "p95_ms": 9370.513046999999,
+        "max_ms": 9370.513046999999,
+        "mean_ms": 8849.8819415,
+        "samples_ms": [
+          8329.250836,
+          9370.513046999999
+        ]
+      },
+      "canonical_rating_batch_100": {
+        "n": 2,
+        "min_ms": 330.72914799999995,
+        "median_ms": 346.190317,
+        "p95_ms": 361.65148600000003,
+        "max_ms": 361.65148600000003,
+        "mean_ms": 346.190317,
+        "samples_ms": [
+          330.72914799999995,
+          361.65148600000003
+        ]
+      },
+      "canonical_rating_update": {
+        "n": 2,
+        "min_ms": 321.421351,
+        "median_ms": 493.82960949999995,
+        "p95_ms": 666.2378679999999,
+        "max_ms": 666.2378679999999,
+        "mean_ms": 493.82960949999995,
+        "samples_ms": [
+          321.421351,
+          666.2378679999999
+        ]
+      },
+      "canonical_runtime_library_reconstruct": {
+        "n": 2,
+        "min_ms": 225.367176,
+        "median_ms": 259.9150105,
+        "p95_ms": 294.46284499999996,
+        "max_ms": 294.46284499999996,
+        "mean_ms": 259.9150105,
+        "samples_ms": [
+          225.367176,
+          294.46284499999996
+        ]
+      },
+      "controller_open": {
+        "n": 1,
+        "min_ms": 6100.016031,
+        "median_ms": 6100.016031,
+        "p95_ms": 6100.016031,
+        "max_ms": 6100.016031,
+        "mean_ms": 6100.016031,
+        "samples_ms": [
+          6100.016031
+        ],
+        "note": "includes canonical open plus runtime snapshot, queue/history load and lock"
+      },
+      "controller_rating_lookup_500": {
+        "n": 2,
+        "min_ms": 0.04051,
+        "median_ms": 0.0718775,
+        "p95_ms": 0.103245,
+        "max_ms": 0.103245,
+        "mean_ms": 0.0718775,
+        "samples_ms": [
+          0.04051,
+          0.103245
+        ]
+      },
+      "controller_track_lookup_500": {
+        "n": 2,
+        "min_ms": 405.22585300000003,
+        "median_ms": 448.5711615,
+        "p95_ms": 491.91647,
+        "max_ms": 491.91647,
+        "mean_ms": 448.5711615,
+        "samples_ms": [
+          405.22585300000003,
+          491.91647
+        ]
+      },
+      "controller_visible_slice_50": {
+        "n": 5,
+        "min_ms": 0.000023,
+        "median_ms": 0.000024999999999999998,
+        "p95_ms": 0.000156,
+        "max_ms": 0.000156,
+        "mean_ms": 0.0000504,
+        "samples_ms": [
+          0.000023,
+          0.000023,
+          0.000024999999999999998,
+          0.000024999999999999998,
+          0.000156
+        ]
+      },
+      "import_apply_50_publication": {
+        "n": 1,
+        "min_ms": 5445.978925,
+        "median_ms": 5445.978925,
+        "p95_ms": 5445.978925,
+        "max_ms": 5445.978925,
+        "mean_ms": 5445.978925,
+        "samples_ms": [
+          5445.978925
+        ],
+        "note": "synchronous canonical transaction + in-memory refresh"
+      },
+      "import_plan_50_over_existing": {
+        "n": 1,
+        "min_ms": 34299.292492,
+        "median_ms": 34299.292492,
+        "p95_ms": 34299.292492,
+        "max_ms": 34299.292492,
+        "mean_ms": 34299.292492,
+        "samples_ms": [
+          34299.292492
+        ],
+        "note": "includes request snapshot construction over the existing library"
+      },
+      "import_prepare_files_50": {
+        "n": 1,
+        "min_ms": 0.651717,
+        "median_ms": 0.651717,
+        "p95_ms": 0.651717,
+        "max_ms": 0.651717,
+        "mean_ms": 0.651717,
+        "samples_ms": [
+          0.651717
+        ]
+      },
+      "portable_fixture_generation": {
+        "n": 1,
+        "min_ms": 2916.630877,
+        "median_ms": 2916.630877,
+        "p95_ms": 2916.630877,
+        "max_ms": 2916.630877,
+        "mean_ms": 2916.630877,
+        "samples_ms": [
+          2916.630877
+        ],
+        "note": "fixture setup only; not a production operation"
+      },
+      "portable_open": {
+        "n": 2,
+        "min_ms": 702.8016540000001,
+        "median_ms": 897.4291615000001,
+        "p95_ms": 1092.056669,
+        "max_ms": 1092.056669,
+        "mean_ms": 897.4291615000001,
+        "samples_ms": [
+          702.8016540000001,
+          1092.056669
+        ]
+      },
+      "portable_reconcile_all_current": {
+        "n": 2,
+        "min_ms": 557.9886389999999,
+        "median_ms": 574.4676675000001,
+        "p95_ms": 590.9466960000001,
+        "max_ms": 590.9466960000001,
+        "mean_ms": 574.4676675000001,
+        "samples_ms": [
+          557.9886389999999,
+          590.9466960000001
+        ]
+      },
+      "portable_reconcile_missing_candidate_walk": {
+        "n": 1,
+        "min_ms": 4777.3747650000005,
+        "median_ms": 4777.3747650000005,
+        "p95_ms": 4777.3747650000005,
+        "max_ms": 4777.3747650000005,
+        "mean_ms": 4777.3747650000005,
+        "samples_ms": [
+          4777.3747650000005
+        ]
+      },
+      "portable_reconcile_refresh_all_fingerprints": {
+        "n": 1,
+        "min_ms": 128437.464245,
+        "median_ms": 128437.464245,
+        "p95_ms": 128437.464245,
+        "max_ms": 128437.464245,
+        "mean_ms": 128437.464245,
+        "samples_ms": [
+          128437.464245
+        ]
+      },
+      "portable_refresh_runtime_library": {
+        "n": 2,
+        "min_ms": 342.756889,
+        "median_ms": 358.3678675,
+        "p95_ms": 373.978846,
+        "max_ms": 373.978846,
+        "mean_ms": 358.3678675,
+        "samples_ms": [
+          342.756889,
+          373.978846
+        ]
+      },
+      "search_albums": {
+        "n": 3,
+        "min_ms": 8.429252,
+        "median_ms": 10.514663,
+        "p95_ms": 10.561396,
+        "max_ms": 10.561396,
+        "mean_ms": 9.835103666666667,
+        "samples_ms": [
+          8.429252,
+          10.514663,
+          10.561396
+        ]
+      },
+      "search_artists": {
+        "n": 3,
+        "min_ms": 0.056352,
+        "median_ms": 0.066065,
+        "p95_ms": 0.24679800000000002,
+        "max_ms": 0.24679800000000002,
+        "mean_ms": 0.12307166666666668,
+        "samples_ms": [
+          0.056352,
+          0.066065,
+          0.24679800000000002
+        ]
+      },
+      "search_common_echoes": {
+        "n": 3,
+        "min_ms": 42.585885,
+        "median_ms": 44.619051999999996,
+        "p95_ms": 73.072488,
+        "max_ms": 73.072488,
+        "mean_ms": 53.42580833333333,
+        "samples_ms": [
+          42.585885,
+          44.619051999999996,
+          73.072488
+        ]
+      },
+      "search_common_midnight": {
+        "n": 3,
+        "min_ms": 35.47745,
+        "median_ms": 37.381237,
+        "p95_ms": 47.512613,
+        "max_ms": 47.512613,
+        "mean_ms": 40.12376666666667,
+        "samples_ms": [
+          35.47745,
+          37.381237,
+          47.512613
+        ]
+      },
+      "search_no_match": {
+        "n": 3,
+        "min_ms": 47.737935,
+        "median_ms": 49.738789,
+        "p95_ms": 51.788839,
+        "max_ms": 51.788839,
+        "mean_ms": 49.755187666666664,
+        "samples_ms": [
+          47.737935,
+          49.738789,
+          51.788839
+        ]
+      },
+      "search_rare_track_id": {
+        "n": 3,
+        "min_ms": 50.389655999999995,
+        "median_ms": 54.86632,
+        "p95_ms": 68.999698,
+        "max_ms": 68.999698,
+        "mean_ms": 58.08522466666667,
+        "samples_ms": [
+          50.389655999999995,
+          54.86632,
+          68.999698
+        ]
+      },
+      "smart_favorites": {
+        "n": 2,
+        "min_ms": 7.190138,
+        "median_ms": 8.33926,
+        "p95_ms": 9.488382,
+        "max_ms": 9.488382,
+        "mean_ms": 8.33926,
+        "samples_ms": [
+          7.190138,
+          9.488382
+        ]
+      },
+      "smart_no_artwork": {
+        "n": 2,
+        "min_ms": 50.539339000000005,
+        "median_ms": 52.812062,
+        "p95_ms": 55.084785,
+        "max_ms": 55.084785,
+        "mean_ms": 52.812062,
+        "samples_ms": [
+          50.539339000000005,
+          55.084785
+        ]
+      },
+      "smart_recently_added_sort": {
+        "n": 2,
+        "min_ms": 26.797036,
+        "median_ms": 29.538896,
+        "p95_ms": 32.280756000000004,
+        "max_ms": 32.280756000000004,
+        "mean_ms": 29.538896,
+        "samples_ms": [
+          26.797036,
+          32.280756000000004
+        ]
+      }
+    }
+  }
+]

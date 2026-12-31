@@ -9,6 +9,7 @@ members = [
     "crates/flux-app",
     "crates/flux-gui",
     "crates/flux-tui",
+    "crates/flux-bench",
 ]
 
 [workspace.package]
