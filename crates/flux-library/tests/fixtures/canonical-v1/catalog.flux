@@ -6,7 +6,7 @@
   "next_track_id": 2,
   "next_artist_id": 3,
   "next_album_id": 3,
-  "next_playlist_id": 1,
+  "next_playlist_id": 2,
   "artists": [
     {
       "id": 1,
@@ -38,6 +38,11 @@
       "record_path": "artists/artist_000001/albums/album_000001/tracks/track_000001.flux"
     }
   ],
-  "playlists": [],
+  "playlists": [
+    {
+      "id": 1,
+      "path": "playlists/playlist_000001.flux"
+    }
+  ],
   "ratings_path": "ratings.flux"
 }

@@ -1334,10 +1334,7 @@ impl CanonicalLibrary {
             upgrade(RelPath::from_utf8(&track.record_path)?)?;
         }
         for playlist in &self.catalog.playlists {
-            upgrade(RelPath::from_utf8(&format!(
-                "{}/playlist.flux",
-                playlist.path
-            ))?)?;
+            upgrade(RelPath::from_utf8(&playlist.path)?)?;
         }
         upgrade(RelPath::from_utf8(&self.catalog.ratings_path)?)?;
         #[cfg(test)]
@@ -15709,9 +15706,7 @@ mod multi_artist_album_tests {
             write_json(&path, &value);
         }
         for playlist in catalog["playlists"].as_array().into_iter().flatten() {
-            let path = root
-                .join(playlist["path"].as_str().expect("path"))
-                .join("playlist.flux");
+            let path = root.join(playlist["path"].as_str().expect("path"));
             let mut value = read_json(&path);
             value["schema_version"] = Value::from(1);
             write_json(&path, &value);
@@ -15804,7 +15799,19 @@ mod multi_artist_album_tests {
         assert_eq!(reopened.next_track_id(), 2);
         assert_eq!(reopened.next_artist_id(), 3);
         assert_eq!(reopened.next_album_id(), 3);
-        assert_eq!(reopened.next_playlist_id(), 1);
+        assert_eq!(reopened.next_playlist_id(), 2);
+        let playlist = reopened
+            .playlist(PlaylistId::new(1))
+            .expect("schema-1 playlist migrates");
+        assert_eq!(playlist.name, "Schema one favourites");
+        assert_eq!(playlist.track_ids, vec![TrackId::new(1)]);
+        let playlist_record =
+            read_json(&root.join(PLAYLISTS_DIR_NAME).join("playlist_000001.flux"));
+        assert_eq!(playlist_record["schema_version"], Value::from(2));
+        assert_eq!(
+            playlist_record["future_playlist_field"],
+            Value::from("preserve")
+        );
         let nirvanas = reopened
             .artists()
             .filter(|artist| artist.name == "Nirvana")
@@ -15834,6 +15841,13 @@ mod multi_artist_album_tests {
             read_json(&root.join(CATALOG_FILE_NAME))["schema_version"],
             Value::from(2)
         );
+        drop(reopened);
+        let reopened = CanonicalLibrary::open(&root).expect("reopen upgraded fixture");
+        let playlist = reopened
+            .playlist(PlaylistId::new(1))
+            .expect("playlist survives reopening");
+        assert_eq!(playlist.name, "Schema one favourites");
+        assert_eq!(playlist.track_ids, vec![TrackId::new(1)]);
     }
 
     #[test]
@@ -15863,10 +15877,19 @@ mod multi_artist_album_tests {
             CanonicalImportAlbumRef::Existing(album),
             Vec::new(),
         );
+        let playlist = library
+            .set_playlist(None, "Migrated playlist", vec![track])
+            .expect("playlist");
         drop(library);
         downgrade_library_to_schema_one(&root);
 
         let reopened = CanonicalLibrary::open(&root).expect("migrate edge library");
+        assert_eq!(
+            reopened
+                .playlist(playlist)
+                .map(|playlist| (playlist.name.as_str(), playlist.track_ids.clone())),
+            Some(("Migrated playlist", vec![track]))
+        );
         assert_eq!(
             reopened
                 .artists()
