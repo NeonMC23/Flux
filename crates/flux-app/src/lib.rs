@@ -4990,6 +4990,7 @@ impl Controller {
         self.last_status = None;
         self.player.stop();
         self.engine.stop();
+        self.foreground_transition = None;
         self.engine_loaded = None;
         self.engine_entry = None;
         self.engine_session = None;
@@ -12089,6 +12090,106 @@ mod tests {
             "outgoing position must advance on its own timeline, not the 1 s incoming duration: {displayed:?}"
         );
         assert_eq!(controller.current_id(), Some(a));
+        controller.shutdown();
+    }
+
+    #[test]
+    fn seek_during_crossfade_targets_the_outgoing_track_and_cancels_the_overlap() {
+        let dir = TempDir::new("crossfade-seek-foreground");
+        let root = dir.path().join("music");
+        fs::create_dir_all(&root).expect("music dir");
+        let a_path = write_dc_wav(&root, "a.wav", 132_300, 0.2);
+        let _b_path = write_dc_wav(&root, "b.wav", 44_100, 0.8);
+        let (mut controller, control) = boot(&dir);
+        scanned(&mut controller, &control, root);
+        let a = id_of(&controller, &a_path);
+        controller.set_crossfade_ms(200);
+        controller.play_track(a);
+        let entry_a = controller.current_queue_entry_id().expect("entry a");
+        let old_session = controller.engine_session.expect("session");
+        let _ = drive(&mut controller, &control, |c, _| {
+            c.foreground_transition.is_some()
+        });
+        assert!(controller.foreground_transition.is_some());
+        let target = Duration::from_millis(1_500);
+        let accepted = controller
+            .seek(target)
+            .expect("outgoing duration governs a foreground seek");
+        assert_eq!(accepted, target, "must not clamp to the 1 s incoming track");
+        assert!(controller.foreground_transition.is_none());
+        assert_eq!(controller.current_queue_entry_id(), Some(entry_a));
+        assert_eq!(controller.current_id(), Some(a));
+        assert_eq!(controller.engine_loaded, Some(a));
+        assert_eq!(controller.engine_entry, Some(entry_a));
+        assert_ne!(controller.engine_session, Some(old_session));
+        assert!(
+            controller.position().abs_diff(target) < Duration::from_millis(80),
+            "seeked position {:?} != {target:?}",
+            controller.position()
+        );
+        let _ = drive(&mut controller, &control, |c, _| {
+            c.position() >= target + Duration::from_millis(50)
+        });
+        assert!(
+            controller.last_error().is_none(),
+            "{:?}",
+            controller.last_error()
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn playlist_queue_replacement_during_crossfade_reconciles_to_the_new_current() {
+        let dir = TempDir::new("crossfade-playlist-replace");
+        let root = dir.path().join("FluxLibrary");
+        create_canonical_library(&root).expect("create canonical library");
+        let incoming = dir.path().join("incoming");
+        fs::create_dir_all(&incoming).expect("incoming dir");
+        let a_path = write_dc_wav(&incoming, "a.wav", 132_300, 0.2);
+        let b_path = write_dc_wav(&incoming, "b.wav", 132_300, 0.8);
+        let c_path = write_dc_wav(&incoming, "c.wav", 132_300, 0.4);
+        let (mut controller, control) = boot_canonical_at(&root);
+        controller
+            .import_files(&[a_path, b_path, c_path], false)
+            .expect("import three tracks");
+        let ids = controller
+            .tracks()
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 3);
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        let playlist = controller
+            .create_playlist_from_tracks("Replacement", &[c])
+            .expect("playlist");
+        controller.set_crossfade_ms(200);
+        controller.play_track(a);
+        controller.enqueue_track(b).expect("enqueue b");
+        let _ = drive(&mut controller, &control, |controller, _| {
+            controller.foreground_transition.is_some()
+        });
+        assert!(controller.foreground_transition.is_some());
+        controller
+            .play_playlist(playlist, 0)
+            .expect("replace active transition");
+        assert!(controller.foreground_transition.is_none());
+        assert_eq!(controller.queue_len(), 1);
+        assert_eq!(controller.current_id(), Some(c));
+        assert_eq!(controller.engine_loaded, Some(c));
+        assert_eq!(
+            controller.engine_entry,
+            controller.current_queue_entry_id(),
+            "engine identity must follow the replacement queue"
+        );
+        assert_eq!(controller.player_state(), PlaybackState::Playing);
+        let _ = drive(&mut controller, &control, |controller, _| {
+            controller.stream_info.is_some() && controller.position() > Duration::from_millis(30)
+        });
+        assert!(
+            controller.last_error().is_none(),
+            "{:?}",
+            controller.last_error()
+        );
         controller.shutdown();
     }
 
