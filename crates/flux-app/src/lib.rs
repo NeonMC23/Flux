@@ -4331,7 +4331,10 @@ impl Controller {
             format!("audio output unavailable after {attempts} recovery attempts: {message}");
         self.audio = AudioStatus::DeviceUnavailable(reason.clone());
         self.foreground_transition = None;
-        self.player.stop();
+        // Exhausting automatic recovery is not an explicit user Stop. Keep
+        // the Player's Playing/Paused intent and saved recovery position so
+        // an explicit retry or output switch can resume it; only an explicit
+        // stop/stop-like action changes playback intent while failed.
         self.engine_loaded = None;
         self.engine_entry = None;
         self.engine_session = None;
@@ -4978,6 +4981,13 @@ impl Controller {
         // erased together with the outgoing transient status.
         let same_history_path = self.history_store.as_ref().map(|store| store.path())
             == history_store.as_ref().map(|store| store.path());
+        if same_history_path && history_write_protected {
+            // The candidate load proved that the same history path is
+            // malformed/unreadable. Suppress the outgoing session's final
+            // save so it cannot overwrite the file before the fresh
+            // protected state is installed.
+            self.history_write_protected = true;
+        }
         let previous_error = self.last_error.clone();
         self.update_playback_history();
         let history_error = self.try_persist_history().or_else(|| {
@@ -5010,10 +5020,15 @@ impl Controller {
         self.queue_store = queue_store;
         self.queue_write_protected = queue_write_protected;
         self.queue_auto_library = queue_auto_library;
-        if !same_history_path {
+        // Reinstall freshly loaded history state whenever it is protected or
+        // the path changed. For a valid same-path reopen, the outgoing
+        // session's final in-memory history already contains the latest
+        // aggregate and was just persisted, so retain it as the fresh
+        // session's writable baseline.
+        if !same_history_path || history_write_protected {
             self.playback_history = playback_history;
-            self.history_write_protected = history_write_protected;
         }
+        self.history_write_protected = history_write_protected;
         self.history_store = history_store;
         self.history_generation = self.history_generation.wrapping_add(1);
         self.shuffle = false;
@@ -8424,7 +8439,7 @@ impl Controller {
         if self.shutdown {
             return;
         }
-        if self.audio_recovery_active() {
+        if self.audio_recovery_active() || self.audio_recovery_failed() {
             self.preloaded_entry = None;
             if self.player.state() == PlaybackState::Stopped {
                 self.restart_recovery_position();
@@ -8504,7 +8519,7 @@ impl Controller {
     }
 
     fn preload_next_queue_entry(&mut self) {
-        if self.audio_recovery_active() {
+        if self.audio_recovery_active() || self.audio_recovery_failed() {
             self.preloaded_entry = None;
             return;
         }
@@ -11302,6 +11317,104 @@ mod tests {
                 .captured()
                 .iter()
                 .any(|sample| sample.abs() > 0.001)
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn exhausted_recovery_preserves_playing_intent_until_explicit_retry() {
+        let dir = TempDir::new("audio-recovery-intent");
+        let fx = fixtures(&dir);
+        let (mut controller, control) = boot(&dir);
+        scanned(&mut controller, &control, fx.root.clone());
+        let a = id_of(&controller, &fx.a);
+        controller.play_track(a);
+        drive(&mut controller, &control, |c, _| {
+            c.audio_diagnostics().played_frames > 4_000
+        });
+        let entry = controller.current_queue_entry_id();
+        let position = controller.position();
+        assert!(position >= Duration::from_millis(80), "{position:?}");
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let controls = Arc::new(Mutex::new(Vec::<NullControl>::new()));
+        let factory_calls = Arc::clone(&calls);
+        let factory_controls = Arc::clone(&controls);
+        let factory: AudioRecoveryFactory = Arc::new(move || {
+            let attempt = factory_calls.fetch_add(1, Ordering::SeqCst);
+            if attempt < 4 {
+                Err("simulated unavailable device".to_owned())
+            } else {
+                let (engine, control) = EngineHandle::spawn_null(44_100, 1);
+                factory_controls
+                    .lock()
+                    .expect("recovery controls mutex")
+                    .push(control);
+                Ok((engine, None))
+            }
+        });
+        controller.enable_test_audio_recovery(factory);
+        inject_fatal_output(&mut controller, "simulated device loss");
+
+        for _ in 0..4 {
+            for _ in 0..2_000 {
+                controller.poll_audio_recovery_at(Instant::now());
+                if controller
+                    .audio_recovery
+                    .as_ref()
+                    .is_some_and(|recovery| recovery.phase != super::AudioRecoveryPhase::Opening)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if controller
+                .audio_recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.phase == super::AudioRecoveryPhase::Waiting)
+            {
+                let next = controller
+                    .audio_recovery
+                    .as_ref()
+                    .and_then(|recovery| recovery.next_attempt)
+                    .expect("next retry deadline");
+                controller.poll_audio_recovery_at(next);
+            }
+        }
+        assert_eq!(
+            controller.audio_recovery.as_ref().map(|r| r.phase),
+            Some(super::AudioRecoveryPhase::Failed)
+        );
+        assert_eq!(
+            controller.player_state(),
+            PlaybackState::Playing,
+            "device failure must not silently become an explicit user stop"
+        );
+        assert_eq!(controller.current_queue_entry_id(), entry);
+        assert!(controller.position().abs_diff(position) <= Duration::from_millis(2));
+
+        assert!(controller.retry_audio_output());
+        wait_for_audio_ready(&mut controller);
+        assert_eq!(controller.player_state(), PlaybackState::Playing);
+        assert_eq!(controller.current_queue_entry_id(), entry);
+        assert!(
+            controller.position().abs_diff(position) <= Duration::from_millis(5),
+            "retry moved playback from {position:?} to {:?}",
+            controller.position()
+        );
+        let recovered = last_recovery_control(&controls);
+        drive(&mut controller, &recovered, |_, _| {
+            recovered
+                .captured()
+                .iter()
+                .any(|sample| sample.abs() > 0.001)
+        });
+        assert!(
+            recovered
+                .captured()
+                .iter()
+                .any(|sample| sample.abs() > 0.001),
+            "explicit retry did not resume audible playback"
         );
         controller.shutdown();
     }
@@ -15658,6 +15771,43 @@ mod tests {
             fs::read(&history_path).expect("history preserved"),
             history_bytes,
             "shutdown overwrote incomplete history"
+        );
+    }
+
+    #[test]
+    fn same_root_reopen_preserves_malformed_history_protection() {
+        let dir = TempDir::new("same-root-history-protect");
+        let root = dir.path().join("FluxLibrary");
+        create_canonical_library(&root).expect("create canonical library");
+        let (mut controller, _control) = boot_canonical_at(&root);
+        assert!(
+            !controller.history_write_protected,
+            "a fresh missing history starts writable"
+        );
+        let history_path = root.join("history.flux");
+        let malformed = b"{ this is not playback history";
+        fs::write(&history_path, malformed).expect("write malformed history");
+
+        controller
+            .switch_to_canonical(&root)
+            .expect("same-root reopen still opens the library");
+        assert!(
+            controller.history_write_protected,
+            "same-root reopen must install the fresh protected state"
+        );
+        assert!(
+            controller
+                .last_error()
+                .is_some_and(|error| error.contains("playback history")),
+            "{:?}",
+            controller.last_error()
+        );
+        controller.persist_history();
+        controller.shutdown();
+        assert_eq!(
+            fs::read(&history_path).expect("history preserved"),
+            malformed,
+            "reopen, explicit save, or shutdown overwrote malformed history"
         );
     }
 
