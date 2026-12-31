@@ -3140,11 +3140,87 @@ fn resolve_import_artist_refs(
     Ok(refs)
 }
 
-fn apply_import_plan_canonical(
-    controller: &mut Controller,
+pub(crate) struct CanonicalImportJob {
+    pub library_root: PathBuf,
+    pub library_id: String,
+    pub generation: u64,
+    pub requests: Vec<flux_library::canonical::CanonicalImportTrackRequest>,
+    pub updates: Vec<flux_library::canonical::CanonicalTrackMetadataUpdate>,
+}
+
+pub(crate) struct CanonicalImportCompletion {
+    request_indices: Vec<usize>,
+    update_indices: Vec<usize>,
+    update_track_ids: Vec<Option<TrackId>>,
+    report: ImportApplyReport,
+}
+
+impl CanonicalImportCompletion {
+    pub(crate) fn finish(mut self, result: Result<Vec<TrackId>, String>) -> ImportApplyReport {
+        match result {
+            Ok(ids) => {
+                for (index, id) in self.request_indices.iter().copied().zip(ids) {
+                    self.report.imported += 1;
+                    self.report.items.push(AppliedImportItem {
+                        index,
+                        track_id: Some(id),
+                        state: ImportItemState::Imported,
+                        message: "Imported as a separate track".to_owned(),
+                    });
+                }
+                for (index, track_id) in self
+                    .update_indices
+                    .iter()
+                    .copied()
+                    .zip(self.update_track_ids.iter().copied())
+                {
+                    self.report.updated += 1;
+                    self.report.items.push(AppliedImportItem {
+                        index,
+                        track_id,
+                        state: ImportItemState::Imported,
+                        message: "Existing metadata updated; audio and TrackId preserved"
+                            .to_owned(),
+                    });
+                }
+            }
+            Err(error) => {
+                for index in self
+                    .request_indices
+                    .iter()
+                    .copied()
+                    .chain(self.update_indices.iter().copied())
+                {
+                    self.report.items.push(AppliedImportItem {
+                        index,
+                        track_id: None,
+                        state: ImportItemState::Failed,
+                        message: error.clone(),
+                    });
+                }
+            }
+        }
+        self.report.failed = self
+            .report
+            .items
+            .iter()
+            .filter(|item| item.state == ImportItemState::Failed)
+            .count();
+        self.report.items.sort_by_key(|item| item.index);
+        self.report
+    }
+}
+
+pub(crate) struct CanonicalImportPreparation {
+    pub job: CanonicalImportJob,
+    pub completion: CanonicalImportCompletion,
+}
+
+pub(crate) fn prepare_canonical_import(
+    controller: &Controller,
     plan: &ImportPlan,
     prepared: &PreparedImport,
-) -> Result<ImportApplyReport, String> {
+) -> Result<CanonicalImportPreparation, String> {
     use flux_library::canonical::{
         CanonicalImportAlbumRef, CanonicalImportArtistRef, CanonicalImportTrackRequest,
     };
@@ -3484,51 +3560,55 @@ fn apply_import_plan_canonical(
             }
         }
     }
-    if !requests.is_empty() || !updates.is_empty() {
-        let generation = plan
-            .target_album
-            .as_ref()
-            .map_or(plan.generation, |target| target.generation);
-        match controller.import_review_batch(generation, requests, updates) {
-            Ok(ids) => {
-                for (index, id) in request_indices.into_iter().zip(ids) {
-                    report.imported += 1;
-                    report.items.push(AppliedImportItem {
-                        index,
-                        track_id: Some(id),
-                        state: ImportItemState::Imported,
-                        message: "Imported as a separate track".to_owned(),
-                    });
-                }
-                for index in update_indices {
-                    report.updated += 1;
-                    report.items.push(AppliedImportItem {
-                        index,
-                        track_id: plan.candidates[index].status().matched_track(),
-                        state: ImportItemState::Imported,
-                        message: "Existing metadata updated; audio and TrackId preserved"
-                            .to_owned(),
-                    });
-                }
-            }
-            Err(error) => {
-                for index in request_indices.into_iter().chain(update_indices) {
-                    report.items.push(AppliedImportItem {
-                        index,
-                        track_id: None,
-                        state: ImportItemState::Failed,
-                        message: error.clone(),
-                    });
-                }
-            }
-        }
-    }
-    report.failed = report
-        .items
+    let generation = plan
+        .target_album
+        .as_ref()
+        .map_or(plan.generation, |target| target.generation);
+    let library_root = controller
+        .canonical_root()
+        .ok_or_else(|| "Canonical import requires a canonical library.".to_owned())?
+        .to_path_buf();
+    let library_id = controller
+        .canonical_store
+        .as_ref()
+        .map(|store| store.library_id().to_owned())
+        .ok_or_else(|| "Canonical import requires a canonical library.".to_owned())?;
+    let update_track_ids = update_indices
         .iter()
-        .filter(|item| item.state == ImportItemState::Failed)
-        .count();
-    report.items.sort_by_key(|item| item.index);
+        .map(|index| plan.candidates[*index].status().matched_track())
+        .collect();
+    Ok(CanonicalImportPreparation {
+        job: CanonicalImportJob {
+            library_root,
+            library_id,
+            generation,
+            requests,
+            updates,
+        },
+        completion: CanonicalImportCompletion {
+            request_indices,
+            update_indices,
+            update_track_ids,
+            report,
+        },
+    })
+}
+
+fn apply_import_plan_canonical(
+    controller: &mut Controller,
+    plan: &ImportPlan,
+    prepared: &PreparedImport,
+) -> Result<ImportApplyReport, String> {
+    let preparation = prepare_canonical_import(controller, plan, prepared)?;
+    let CanonicalImportPreparation { job, completion } = preparation;
+    let has_work = !job.requests.is_empty() || !job.updates.is_empty();
+    let generation = job.generation;
+    let result = if has_work {
+        controller.import_review_batch(generation, job.requests, job.updates)
+    } else {
+        Ok(Vec::new())
+    };
+    let report = completion.finish(result);
     controller.report_status(format!(
         "Canonical import: {} imported, {} updated, {} failed, {} skipped.",
         report.imported, report.updated, report.failed, report.skipped
@@ -3544,7 +3624,7 @@ pub fn import_preflight_issues(controller: &Controller, plan: &ImportPlan) -> Ve
     import_preflight_issues_with_file_state(controller, plan, true)
 }
 
-fn import_preflight_issues_with_file_state(
+pub(crate) fn import_preflight_issues_with_file_state(
     controller: &Controller,
     plan: &ImportPlan,
     check_file_state: bool,
@@ -3791,6 +3871,7 @@ pub fn apply_import_plan(
     plan: &ImportPlan,
     prepared: &PreparedImport,
 ) -> Result<ImportApplyReport, String> {
+    controller.background_mutation_guard()?;
     if plan.cancelled || prepared.cancelled {
         return Err("The import was cancelled; no catalogue changes were made.".to_owned());
     }

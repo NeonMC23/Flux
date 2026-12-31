@@ -59,8 +59,10 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use std::cell::RefCell;
@@ -679,6 +681,8 @@ impl CreatedLibrary {
 /// these paths: refusal is total, exactly as in migration.
 #[derive(Debug)]
 pub enum CreateLibraryError {
+    /// A background operation is in progress on the active library.
+    BackgroundOperation,
     /// The supplied root does not exist, is not a directory, or
     /// cannot be canonicalized. (Creation never invents directories
     /// from a typed path.)
@@ -727,6 +731,10 @@ pub enum CreateLibraryError {
 impl fmt::Display for CreateLibraryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BackgroundOperation => write!(
+                f,
+                "a background library operation is in progress; try again when it finishes"
+            ),
             Self::RootInvalid { root, reason } => {
                 write!(f, "library root {} is not usable: {reason}", root.display())
             }
@@ -799,6 +807,8 @@ impl From<PortableOpenError> for CreateLibraryError {
 /// completely unchanged — the candidate was never installed.
 #[derive(Debug)]
 pub enum SwitchError {
+    /// A background operation is in progress on the active library.
+    BackgroundOperation,
     /// A scan is in progress (the library is owned by the scan
     /// thread); retry when it finishes.
     ScanInProgress,
@@ -818,6 +828,12 @@ pub enum SwitchError {
 impl fmt::Display for SwitchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BackgroundOperation => {
+                write!(
+                    f,
+                    "a background library operation is in progress; try again when it finishes"
+                )
+            }
             Self::ScanInProgress => {
                 write!(
                     f,
@@ -836,7 +852,7 @@ impl fmt::Display for SwitchError {
 impl std::error::Error for SwitchError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::ScanInProgress | Self::ShuttingDown => None,
+            Self::BackgroundOperation | Self::ScanInProgress | Self::ShuttingDown => None,
             Self::Portable(err) => Some(err),
             Self::Legacy(err) => Some(err),
             Self::Lock(err) => Some(err),
@@ -914,11 +930,187 @@ pub enum ControllerEvent {
     PlaybackChanged,
     /// Derived local playback history changed.
     HistoryChanged,
+    /// Background operation status started, changed, or finished. Frontends
+    /// should re-read [`Controller::background_operation`] and consume results.
+    BackgroundOperationChanged,
     /// An informational message for the user.
     Status(String),
     /// A user-facing error. Playback state has already been made
     /// consistent (stopped) by the time this is reported.
     Error(String),
+}
+
+/// The kind of expensive shared operation currently owned by the Controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundOperationKind {
+    /// Import review publication through the canonical transaction engine.
+    ImportPublication,
+    /// Restore of one retained canonical catalogue backup generation.
+    CatalogueBackupRestore,
+}
+
+impl BackgroundOperationKind {
+    /// Short user-facing label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ImportPublication => "import publication",
+            Self::CatalogueBackupRestore => "catalogue backup restore",
+        }
+    }
+}
+
+/// Explicit lifecycle state of a background operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundOperationState {
+    /// Worker is running and has not reached a terminal state.
+    Running,
+    /// Cancellation was requested; the worker may still be validating.
+    Cancelling,
+    /// The operation completed and committed its result.
+    Succeeded,
+    /// The operation failed or every import candidate failed.
+    Failed,
+    /// The operation was cancelled before publication; no catalogue write occurred.
+    Cancelled,
+}
+
+/// Shared snapshot of the active (or most recently completed) background
+/// operation. Frontends can render this without knowing worker details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundOperationStatus {
+    /// Monotonic operation id, unique within the session.
+    pub id: u64,
+    /// Operation kind.
+    pub kind: BackgroundOperationKind,
+    /// Current lifecycle state.
+    pub state: BackgroundOperationState,
+    /// Short current stage label.
+    pub phase: String,
+    /// Human-readable progress/failure message.
+    pub message: String,
+    /// Completed units of the current stage.
+    pub done: usize,
+    /// Total units of the current stage, or zero when indeterminate.
+    pub total: usize,
+    /// Whether cancellation can still prevent the final commit.
+    pub cancellable: bool,
+}
+
+/// Structured result of a completed background operation. Results are kept
+/// until the frontend consumes them with `take_*_result`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundTaskResult<T> {
+    /// Operation committed successfully and produced `T`.
+    Completed(T),
+    /// Cancelled before commit; no catalogue state changed.
+    Cancelled,
+    /// Failed before producing a report/result.
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct BackgroundProgress {
+    phase: String,
+    message: String,
+    done: usize,
+    total: usize,
+    cancellable: bool,
+}
+
+impl Default for BackgroundProgress {
+    fn default() -> Self {
+        Self {
+            phase: "Starting".to_owned(),
+            message: "Starting background operation…".to_owned(),
+            done: 0,
+            total: 1,
+            cancellable: true,
+        }
+    }
+}
+
+enum BackgroundCompletion {
+    Import(import::CanonicalImportCompletion),
+    Restore { generation: u64 },
+}
+
+enum BackgroundJobOutcome {
+    Import(BackgroundImportOutcome),
+    Restore(BackgroundRestoreOutcome),
+}
+
+enum BackgroundImportOutcome {
+    Committed {
+        ids: Vec<TrackId>,
+        store: CanonicalLibrary,
+        library: Library,
+        cleanup_warning: Option<String>,
+    },
+    Cancelled,
+    Failed {
+        message: String,
+        store: Option<CanonicalLibrary>,
+        library: Option<Library>,
+        cleanup_warning: Option<String>,
+    },
+}
+
+enum BackgroundRestoreOutcome {
+    Committed {
+        store: CanonicalLibrary,
+        library: Library,
+        cleanup_warning: Option<String>,
+    },
+    Cancelled,
+    Failed {
+        message: String,
+        store: Option<CanonicalLibrary>,
+        library: Option<Library>,
+        cleanup_warning: Option<String>,
+    },
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct BackgroundTestGate {
+    state: Mutex<(bool, bool)>,
+    ready: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl BackgroundTestGate {
+    fn enter_and_wait(&self) {
+        let mut state = self.state.lock().expect("background test gate");
+        state.0 = true;
+        self.ready.notify_all();
+        while !state.1 {
+            state = self.ready.wait(state).expect("background test gate wait");
+        }
+    }
+
+    fn wait_until_entered(&self) {
+        let mut state = self.state.lock().expect("background test gate");
+        while !state.0 {
+            state = self.ready.wait(state).expect("background test gate wait");
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().expect("background test gate");
+        state.1 = true;
+        self.ready.notify_all();
+    }
+}
+
+struct BackgroundJob {
+    id: u64,
+    kind: BackgroundOperationKind,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<Mutex<BackgroundProgress>>,
+    rx: Receiver<BackgroundJobOutcome>,
+    worker: Option<JoinHandle<()>>,
+    completion: BackgroundCompletion,
 }
 
 /// Frontend-neutral oscilloscope state derived from the engine's real
@@ -1916,6 +2108,16 @@ pub struct Controller {
     /// technical-duration persistence.
     duration_hints: RefCell<BTreeMap<(u64, TrackId), Option<u64>>>,
     scan_rx: Option<Receiver<ScanOutcome>>,
+    /// At most one expensive canonical operation runs off the UI thread.
+    background_job: Option<BackgroundJob>,
+    /// Latest running/completed background status for frontends.
+    background_status: Option<BackgroundOperationStatus>,
+    background_operation_seq: u64,
+    /// Completed import/restore results awaiting frontend consumption.
+    background_import_results: BTreeMap<u64, BackgroundTaskResult<ImportApplyReport>>,
+    background_restore_results: BTreeMap<u64, BackgroundTaskResult<()>>,
+    #[cfg(test)]
+    background_test_gate: Option<Arc<BackgroundTestGate>>,
     /// In-memory identity of the active library instance. Incremented on
     /// every successful install, including a same-path reopen, so async work
     /// can distinguish instances even when IDs/paths overlap.
@@ -2356,6 +2558,13 @@ impl Controller {
             portable_recovery,
             roots,
             scan_rx: None,
+            background_job: None,
+            background_status: None,
+            background_operation_seq: 0,
+            background_import_results: BTreeMap::new(),
+            background_restore_results: BTreeMap::new(),
+            #[cfg(test)]
+            background_test_gate: None,
             library_session: 1,
             shutdown: false,
             outbox: Vec::new(),
@@ -2643,6 +2852,10 @@ impl Controller {
         rating: Option<u8>,
         favorite: bool,
     ) -> Result<(), String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         let Some(store) = self.canonical_store.as_mut() else {
             return Err("Ratings require a canonical library.".to_owned());
         };
@@ -2659,6 +2872,10 @@ impl Controller {
         name: &str,
         track_ids: Vec<TrackId>,
     ) -> Result<PlaylistId, String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         let Some(store) = self.canonical_store.as_mut() else {
             return Err("Playlists require a canonical library.".to_owned());
         };
@@ -2669,6 +2886,10 @@ impl Controller {
 
     /// Creates an empty canonical playlist.
     pub fn create_playlist(&mut self, name: &str) -> Result<PlaylistId, String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         let Some(store) = self.canonical_store.as_mut() else {
             return Err("Playlists require a canonical library.".to_owned());
         };
@@ -2688,6 +2909,10 @@ impl Controller {
         expected_name: &str,
         expected_track_ids: &[TrackId],
     ) -> Result<(), String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         let Some(store) = self.canonical_store.as_mut() else {
             return Err("Playlists require a canonical library.".to_owned());
         };
@@ -2713,6 +2938,10 @@ impl Controller {
         positions: &[usize],
         expected_track_ids: &[TrackId],
     ) -> Result<usize, String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         let Some(store) = self.canonical_store.as_mut() else {
             return Err("Playlists require a canonical library.".to_owned());
         };
@@ -2753,6 +2982,10 @@ impl Controller {
         to: usize,
         expected_track_ids: &[TrackId],
     ) -> Result<(), String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         let Some(store) = self.canonical_store.as_mut() else {
             return Err("Playlists require a canonical library.".to_owned());
         };
@@ -2786,6 +3019,10 @@ impl Controller {
         id: PlaylistId,
         expected_track_ids: &[TrackId],
     ) -> Result<(), String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         let Some(store) = self.canonical_store.as_mut() else {
             return Err("Playlists require a canonical library.".to_owned());
         };
@@ -2811,6 +3048,10 @@ impl Controller {
         expected_name: &str,
         expected_track_ids: &[TrackId],
     ) -> Result<(), String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         let Some(store) = self.canonical_store.as_mut() else {
             return Err("Playlists require a canonical library.".to_owned());
         };
@@ -2955,6 +3196,10 @@ impl Controller {
     /// Sets the favorite flag for several tracks in one canonical transaction.
     /// Existing ratings are preserved.
     pub fn set_favorites(&mut self, ids: &[TrackId], favorite: bool) -> Result<usize, String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         if ids.is_empty() {
             return Err("Select at least one track.".to_owned());
         }
@@ -2988,6 +3233,10 @@ impl Controller {
         ids: &[TrackId],
         expected_track_ids: &[TrackId],
     ) -> Result<usize, String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         if ids.is_empty() {
             return Err("Select at least one track.".to_owned());
         }
@@ -3026,6 +3275,10 @@ impl Controller {
         name: &str,
         ids: &[TrackId],
     ) -> Result<PlaylistId, String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         if ids.is_empty() {
             return Err("Select at least one track.".to_owned());
         }
@@ -3066,6 +3319,10 @@ impl Controller {
 
     /// Stores optional managed LRC text for a track.
     pub fn set_lyrics(&mut self, id: TrackId, lyrics: Option<&str>) -> Result<(), String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         let Some(store) = self.canonical_store.as_mut() else {
             return Err("Lyrics require a canonical library.".to_owned());
         };
@@ -3208,6 +3465,10 @@ impl Controller {
         ids: &[TrackId],
         rating: Option<u8>,
     ) -> Result<usize, String> {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message.clone());
+            return Err(message);
+        }
         if ids.is_empty() {
             return Err("Select at least one track.".to_owned());
         }
@@ -4032,6 +4293,326 @@ impl Controller {
         self.scan_rx.is_some()
     }
 
+    /// Whether a background shared operation is currently running.
+    #[must_use]
+    pub fn is_background_operation_running(&self) -> bool {
+        self.background_job.is_some()
+    }
+
+    /// Current background operation snapshot, or the most recent completed
+    /// status. Frontends can render lifecycle, phase, progress and cancellation
+    /// state from this single source of truth.
+    #[must_use]
+    pub fn background_operation(&self) -> Option<BackgroundOperationStatus> {
+        if let Some(job) = self.background_job.as_ref() {
+            let progress = job
+                .progress
+                .lock()
+                .map(|progress| progress.clone())
+                .unwrap_or_default();
+            let cancelling = job.cancel.load(Ordering::Acquire);
+            Some(BackgroundOperationStatus {
+                id: job.id,
+                kind: job.kind,
+                state: if cancelling && progress.cancellable {
+                    BackgroundOperationState::Cancelling
+                } else {
+                    BackgroundOperationState::Running
+                },
+                phase: progress.phase,
+                message: progress.message,
+                done: progress.done,
+                total: progress.total,
+                cancellable: progress.cancellable,
+            })
+        } else {
+            self.background_status.clone()
+        }
+    }
+
+    /// Requests cancellation of the active background operation. Returns
+    /// whether an operation was active. Cancellation is cooperative: it is
+    /// honoured at safe checkpoints before the final catalogue commit; once a
+    /// commit begins the operation finishes atomically. A task that has not
+    /// reached its commit still completes as cancelled with no catalogue write.
+    pub fn cancel_background_operation(&mut self) -> bool {
+        let Some(job) = self.background_job.as_ref() else {
+            return false;
+        };
+        job.cancel.store(true, Ordering::Release);
+        if let Ok(mut progress) = job.progress.lock() {
+            progress.message = if progress.cancellable {
+                "Cancellation requested; stopping at the next safe checkpoint…".to_owned()
+            } else {
+                "Final commit already started; waiting for it to finish safely…".to_owned()
+            };
+        }
+        self.outbox
+            .push(ControllerEvent::BackgroundOperationChanged);
+        true
+    }
+
+    /// Consumes the oldest completed background import result, if any.
+    pub fn take_background_import_result(
+        &mut self,
+    ) -> Option<(u64, BackgroundTaskResult<ImportApplyReport>)> {
+        self.background_import_results.pop_first()
+    }
+
+    /// Consumes the oldest completed background backup-restore result, if any.
+    pub fn take_background_restore_result(&mut self) -> Option<(u64, BackgroundTaskResult<()>)> {
+        self.background_restore_results.pop_first()
+    }
+
+    /// Retained catalogue backup generations for the active canonical library.
+    pub fn catalogue_backup_generations(&self) -> Result<Vec<u64>, String> {
+        let Some(store) = self.canonical_store.as_ref() else {
+            return Err("Catalogue backups require a canonical library.".to_owned());
+        };
+        store
+            .catalogue_backup_generations()
+            .map_err(|err| format!("Could not list catalogue backups: {err}"))
+    }
+
+    fn next_background_operation_id(&mut self) -> u64 {
+        self.background_operation_seq = self.background_operation_seq.wrapping_add(1).max(1);
+        self.background_operation_seq
+    }
+
+    pub(crate) fn background_mutation_guard(&self) -> Result<(), String> {
+        if let Some(job) = self.background_job.as_ref() {
+            return Err(format!(
+                "A background {} is in progress; wait for it to finish before changing the library.",
+                job.kind.label()
+            ));
+        }
+        Ok(())
+    }
+
+    fn store_background_import_result(
+        &mut self,
+        id: u64,
+        result: BackgroundTaskResult<ImportApplyReport>,
+    ) {
+        self.background_import_results.insert(id, result);
+        while self.background_import_results.len() > 8 {
+            let Some(oldest) = self.background_import_results.keys().next().copied() else {
+                break;
+            };
+            self.background_import_results.remove(&oldest);
+        }
+    }
+
+    fn store_background_restore_result(&mut self, id: u64, result: BackgroundTaskResult<()>) {
+        self.background_restore_results.insert(id, result);
+        while self.background_restore_results.len() > 8 {
+            let Some(oldest) = self.background_restore_results.keys().next().copied() else {
+                break;
+            };
+            self.background_restore_results.remove(&oldest);
+        }
+    }
+
+    /// Starts canonical import publication on a background worker. The caller
+    /// retains its reviewed plan/prepared data until the result is consumed
+    /// with [`take_background_import_result`]. The worker validates/prepares
+    /// against its own opened store, checks the library identity/generation,
+    /// and publishes through the normal atomic canonical transaction. During
+    /// the operation reads, navigation, playback and queue interaction remain
+    /// available; conflicting library mutations return an explicit busy error.
+    ///
+    /// Cancellation is honoured before the final commit starts. A committed
+    /// operation returns `Completed(report)`; a pre-commit cancellation
+    /// returns `Cancelled` with no catalogue changes.
+    pub fn start_import_publication(
+        &mut self,
+        plan: &ImportPlan,
+        prepared: &PreparedImport,
+    ) -> Result<u64, String> {
+        if self.shutdown {
+            return Err("Flux is shutting down; the import was not started.".to_owned());
+        }
+        if let Some(job) = self.background_job.as_ref() {
+            return Err(format!(
+                "A background {} is already running; wait for it to finish before starting another operation.",
+                job.kind.label()
+            ));
+        }
+        if self.is_scanning() {
+            return Err("A library scan is in progress; import after it finishes.".to_owned());
+        }
+        self.ownership_guard()?;
+        if plan.cancelled || prepared.cancelled {
+            return Err("The import was cancelled; no catalogue changes were made.".to_owned());
+        }
+        let preflight = import::import_preflight_issues_with_file_state(self, plan, false);
+        if !preflight.is_empty() {
+            return Err(format!(
+                "Import preflight found {} blocking issue(s); nothing was copied or published.\n{}",
+                preflight.len(),
+                preflight.join("\n")
+            ));
+        }
+        let preparation = import::prepare_canonical_import(self, plan, prepared)?;
+        let id = self.next_background_operation_id();
+        let has_work = !preparation.job.requests.is_empty() || !preparation.job.updates.is_empty();
+        if !has_work {
+            let report = preparation.completion.finish(Ok(Vec::new()));
+            let message = format!(
+                "Canonical import: {} imported, {} updated, {} failed, {} skipped.",
+                report.imported, report.updated, report.failed, report.skipped
+            );
+            self.store_background_import_result(id, BackgroundTaskResult::Completed(report));
+            self.background_status = Some(BackgroundOperationStatus {
+                id,
+                kind: BackgroundOperationKind::ImportPublication,
+                state: BackgroundOperationState::Succeeded,
+                phase: "Complete".to_owned(),
+                message: message.clone(),
+                done: 1,
+                total: 1,
+                cancellable: false,
+            });
+            self.report_status(message);
+            self.outbox
+                .push(ControllerEvent::BackgroundOperationChanged);
+            return Ok(id);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new(BackgroundProgress {
+            phase: "Preparing publication".to_owned(),
+            message: "Opening the library for publication…".to_owned(),
+            done: 0,
+            total: 1,
+            cancellable: true,
+        }));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_progress = Arc::clone(&progress);
+        let lease = self.library_lock.clone();
+        let job_data = preparation.job;
+        #[cfg(test)]
+        let test_gate = self.background_test_gate.take();
+        let worker = std::thread::spawn(move || {
+            let _lease = lease;
+            #[cfg(test)]
+            if let Some(gate) = test_gate {
+                gate.enter_and_wait();
+            }
+            let outcome = run_background_import_job(job_data, &worker_cancel, &worker_progress);
+            let _ = tx.send(BackgroundJobOutcome::Import(outcome));
+        });
+        self.background_job = Some(BackgroundJob {
+            id,
+            kind: BackgroundOperationKind::ImportPublication,
+            cancel,
+            progress,
+            rx,
+            worker: Some(worker),
+            completion: BackgroundCompletion::Import(preparation.completion),
+        });
+        self.background_status = Some(BackgroundOperationStatus {
+            id,
+            kind: BackgroundOperationKind::ImportPublication,
+            state: BackgroundOperationState::Running,
+            phase: "Preparing publication".to_owned(),
+            message: "Opening the library for publication…".to_owned(),
+            done: 0,
+            total: 1,
+            cancellable: true,
+        });
+        self.outbox
+            .push(ControllerEvent::BackgroundOperationChanged);
+        Ok(id)
+    }
+
+    /// Starts restoration of a retained canonical catalogue backup generation
+    /// on a background worker. Reads remain available; conflicting library
+    /// mutations are refused until completion. The worker validates the
+    /// backup and restores through the normal atomic canonical transaction;
+    /// cancellation is honoured until the final commit begins.
+    pub fn start_catalogue_backup_restore(&mut self, generation: u64) -> Result<u64, String> {
+        if self.shutdown {
+            return Err("Flux is shutting down; the restore was not started.".to_owned());
+        }
+        if let Some(job) = self.background_job.as_ref() {
+            return Err(format!(
+                "A background {} is already running; wait for it to finish before starting another operation.",
+                job.kind.label()
+            ));
+        }
+        if self.is_scanning() {
+            return Err("A library scan is in progress; restore after it finishes.".to_owned());
+        }
+        self.ownership_guard()?;
+        let Some(root) = self.canonical_root().map(Path::to_path_buf) else {
+            return Err("Catalogue backup restore requires a canonical library.".to_owned());
+        };
+        let library_id = self
+            .canonical_store
+            .as_ref()
+            .map(|store| store.library_id().to_owned())
+            .ok_or_else(|| "Catalogue backup restore requires a canonical library.".to_owned())?;
+        if self.active_library_missing() {
+            return Err(
+                "The active canonical library folder is unavailable; reopen it before restoring."
+                    .to_owned(),
+            );
+        }
+        let id = self.next_background_operation_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new(BackgroundProgress {
+            phase: "Validating backup".to_owned(),
+            message: format!("Validating catalogue backup generation {generation}…"),
+            done: 0,
+            total: 1,
+            cancellable: true,
+        }));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_progress = Arc::clone(&progress);
+        let lease = self.library_lock.clone();
+        #[cfg(test)]
+        let test_gate = self.background_test_gate.take();
+        let worker = std::thread::spawn(move || {
+            let _lease = lease;
+            #[cfg(test)]
+            if let Some(gate) = test_gate {
+                gate.enter_and_wait();
+            }
+            let outcome = run_background_restore_job(
+                &root,
+                &library_id,
+                generation,
+                &worker_cancel,
+                &worker_progress,
+            );
+            let _ = tx.send(BackgroundJobOutcome::Restore(outcome));
+        });
+        self.background_job = Some(BackgroundJob {
+            id,
+            kind: BackgroundOperationKind::CatalogueBackupRestore,
+            cancel,
+            progress,
+            rx,
+            worker: Some(worker),
+            completion: BackgroundCompletion::Restore { generation },
+        });
+        self.background_status = Some(BackgroundOperationStatus {
+            id,
+            kind: BackgroundOperationKind::CatalogueBackupRestore,
+            state: BackgroundOperationState::Running,
+            phase: "Validating backup".to_owned(),
+            message: format!("Validating catalogue backup generation {generation}…"),
+            done: 0,
+            total: 1,
+            cancellable: true,
+        });
+        self.outbox
+            .push(ControllerEvent::BackgroundOperationChanged);
+        Ok(id)
+    }
+
     /// Whether (and why not) device audio is available.
     #[must_use]
     pub fn audio_status(&self) -> &AudioStatus {
@@ -4540,6 +5121,7 @@ impl Controller {
     }
 
     fn ownership_guard(&self) -> Result<(), String> {
+        self.background_mutation_guard()?;
         if self.active_library_is_owned() {
             Ok(())
         } else {
@@ -4665,6 +5247,10 @@ impl Controller {
             self.report_error(SwitchError::ScanInProgress.to_string());
             return Err(SwitchError::ScanInProgress);
         }
+        if self.background_job.is_some() {
+            self.report_error(SwitchError::BackgroundOperation.to_string());
+            return Err(SwitchError::BackgroundOperation);
+        }
         let root = canonical_library_root(library_root).map_err(|err| {
             let err = SwitchError::from(err);
             self.report_error(err.to_string());
@@ -4746,6 +5332,9 @@ impl Controller {
         if self.is_scanning() {
             return Err(CreateLibraryError::ScanInProgress);
         }
+        if self.background_job.is_some() {
+            return Err(CreateLibraryError::BackgroundOperation);
+        }
         let created = create_canonical_library(library_root)?;
         self.switch_to_canonical(created.root()).map_err(|err| {
             CreateLibraryError::Verification {
@@ -4786,6 +5375,10 @@ impl Controller {
         if self.is_scanning() {
             self.report_error(SwitchError::ScanInProgress.to_string());
             return Err(SwitchError::ScanInProgress);
+        }
+        if self.background_job.is_some() {
+            self.report_error(SwitchError::BackgroundOperation.to_string());
+            return Err(SwitchError::BackgroundOperation);
         }
         let root = match canonical_portable_root(library_root) {
             Ok(root) => root,
@@ -4894,6 +5487,10 @@ impl Controller {
             self.report_error(CreateLibraryError::ScanInProgress.to_string());
             return Err(CreateLibraryError::ScanInProgress);
         }
+        if self.background_job.is_some() {
+            self.report_error(CreateLibraryError::BackgroundOperation.to_string());
+            return Err(CreateLibraryError::BackgroundOperation);
+        }
         let created = match create_portable_library(library_root) {
             Ok(created) => created,
             Err(err) => {
@@ -4945,6 +5542,10 @@ impl Controller {
         if self.is_scanning() {
             self.report_error(SwitchError::ScanInProgress.to_string());
             return Err(SwitchError::ScanInProgress);
+        }
+        if self.background_job.is_some() {
+            self.report_error(SwitchError::BackgroundOperation.to_string());
+            return Err(SwitchError::BackgroundOperation);
         }
         let same_current = match (&self.storage, &index_path) {
             (
@@ -6668,6 +7269,7 @@ impl Controller {
     /// the scan worker then), portable backend active, no
     /// unacknowledged recovery.
     fn portable_maintenance_guard(&self) -> Result<(), String> {
+        self.background_mutation_guard()?;
         if self.is_scanning() {
             return Err("A library scan is in progress; try again when it finishes.".to_owned());
         }
@@ -7665,6 +8267,10 @@ impl Controller {
     /// mode the library root itself is the session's initial scan
     /// root, so refresh always has somewhere to look.)
     pub fn refresh(&mut self) {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message);
+            return;
+        }
         if let StorageBackend::Canonical { root } = &self.storage {
             let root = root.clone();
             match CanonicalLibrary::open(&root) {
@@ -7821,6 +8427,30 @@ impl Controller {
     pub fn shutdown_in_place(&mut self) {
         if self.shutdown {
             return;
+        }
+        if let Some(mut job) = self.background_job.take() {
+            job.cancel.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match job.rx.try_recv() {
+                    Ok(_) | Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            if let Some(worker) = job.worker.take() {
+                let finish_deadline = Instant::now() + Duration::from_secs(2);
+                while !worker.is_finished() && Instant::now() < finish_deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if worker.is_finished() {
+                    let _ = worker.join();
+                }
+            }
         }
         self.update_playback_history();
         self.persist_history();
@@ -8054,6 +8684,259 @@ impl Controller {
         }
     }
 
+    fn poll_background_operation(&mut self, events: &mut Vec<ControllerEvent>) {
+        let Some(job) = self.background_job.as_ref() else {
+            return;
+        };
+        let received = match job.rx.try_recv() {
+            Ok(outcome) => Some(Ok(outcome)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(())),
+        };
+        let Some(received) = received else {
+            return;
+        };
+        let mut job = self.background_job.take().expect("background job checked");
+        if let Some(worker) = job.worker.take() {
+            let _ = worker.join();
+        }
+        let id = job.id;
+        let kind = job.kind;
+        let mut final_state = BackgroundOperationState::Failed;
+        let mut final_phase = "Failed".to_owned();
+        let final_message;
+        match (job.completion, received) {
+            (
+                BackgroundCompletion::Import(completion),
+                Ok(BackgroundJobOutcome::Import(outcome)),
+            ) => match outcome {
+                BackgroundImportOutcome::Committed {
+                    ids,
+                    store,
+                    library,
+                    cleanup_warning,
+                } => {
+                    let report = completion.finish(Ok(ids));
+                    self.install_background_canonical_store(store, library, false);
+                    if let Some(warning) = cleanup_warning {
+                        self.report_error(format!(
+                            "The import committed, but managed-resource cleanup is incomplete and will be retried on reopen: {warning}"
+                        ));
+                    }
+                    let all_failed = report.failed > 0 && report.imported + report.updated == 0;
+                    final_state = if all_failed {
+                        BackgroundOperationState::Failed
+                    } else {
+                        BackgroundOperationState::Succeeded
+                    };
+                    final_phase = if all_failed {
+                        "Import needs attention".to_owned()
+                    } else {
+                        "Complete".to_owned()
+                    };
+                    final_message = format!(
+                        "Canonical import: {} imported, {} updated, {} failed, {} skipped.",
+                        report.imported, report.updated, report.failed, report.skipped
+                    );
+                    self.store_background_import_result(
+                        id,
+                        BackgroundTaskResult::Completed(report),
+                    );
+                    if all_failed {
+                        self.report_error(final_message.clone());
+                    } else {
+                        self.report_status(final_message.clone());
+                    }
+                }
+                BackgroundImportOutcome::Cancelled => {
+                    final_state = BackgroundOperationState::Cancelled;
+                    final_phase = "Cancelled".to_owned();
+                    final_message =
+                        "Import publication cancelled before commit; no catalogue changes were made."
+                            .to_owned();
+                    self.store_background_import_result(id, BackgroundTaskResult::Cancelled);
+                    self.report_status(final_message.clone());
+                }
+                BackgroundImportOutcome::Failed {
+                    message,
+                    store,
+                    library,
+                    cleanup_warning,
+                } => {
+                    let report = completion.finish(Err(message.clone()));
+                    if let (Some(store), Some(library)) = (store, library) {
+                        self.install_background_canonical_store(store, library, false);
+                    }
+                    if let Some(warning) = cleanup_warning {
+                        self.report_error(format!(
+                            "Managed-resource cleanup is incomplete and will be retried on reopen: {warning}"
+                        ));
+                    }
+                    final_state = BackgroundOperationState::Failed;
+                    final_phase = "Failed".to_owned();
+                    final_message = message;
+                    self.store_background_import_result(
+                        id,
+                        BackgroundTaskResult::Completed(report),
+                    );
+                    self.report_error(final_message.clone());
+                }
+            },
+            (
+                BackgroundCompletion::Restore { generation },
+                Ok(BackgroundJobOutcome::Restore(outcome)),
+            ) => match outcome {
+                BackgroundRestoreOutcome::Committed {
+                    store,
+                    library,
+                    cleanup_warning,
+                } => {
+                    self.install_background_canonical_store(store, library, true);
+                    if let Some(warning) = cleanup_warning {
+                        self.report_error(format!(
+                            "The catalogue was restored, but managed-resource cleanup is incomplete and will be retried on reopen: {warning}"
+                        ));
+                    }
+                    final_state = BackgroundOperationState::Succeeded;
+                    final_phase = "Complete".to_owned();
+                    final_message = format!("Restored catalogue backup generation {generation}.");
+                    self.store_background_restore_result(id, BackgroundTaskResult::Completed(()));
+                    self.report_status(final_message.clone());
+                }
+                BackgroundRestoreOutcome::Cancelled => {
+                    final_state = BackgroundOperationState::Cancelled;
+                    final_phase = "Cancelled".to_owned();
+                    final_message = format!(
+                        "Catalogue backup restore generation {generation} cancelled before commit; no catalogue changes were made."
+                    );
+                    self.store_background_restore_result(id, BackgroundTaskResult::Cancelled);
+                    self.report_status(final_message.clone());
+                }
+                BackgroundRestoreOutcome::Failed {
+                    message,
+                    store,
+                    library,
+                    cleanup_warning,
+                } => {
+                    if let (Some(store), Some(library)) = (store, library) {
+                        self.install_background_canonical_store(store, library, true);
+                    }
+                    if let Some(warning) = cleanup_warning {
+                        self.report_error(format!(
+                            "Managed-resource cleanup is incomplete and will be retried on reopen: {warning}"
+                        ));
+                    }
+                    final_message = message;
+                    self.store_background_restore_result(
+                        id,
+                        BackgroundTaskResult::Failed(final_message.clone()),
+                    );
+                    self.report_error(final_message.clone());
+                }
+            },
+            (completion, _) => {
+                let message = format!("The background {} ended unexpectedly.", kind.label());
+                if let Some(root) = self.canonical_root().map(Path::to_path_buf)
+                    && let Ok(mut store) = CanonicalLibrary::open(&root)
+                {
+                    if let Some(warning) = store.take_cleanup_warning() {
+                        self.report_error(format!(
+                            "Managed-resource cleanup is incomplete and will be retried on reopen: {warning}"
+                        ));
+                    }
+                    let library = store.runtime_library();
+                    self.install_background_canonical_store(store, library, true);
+                }
+                match completion {
+                    BackgroundCompletion::Import(completion) => {
+                        let report = completion.finish(Err(message.clone()));
+                        self.store_background_import_result(
+                            id,
+                            BackgroundTaskResult::Completed(report),
+                        );
+                    }
+                    BackgroundCompletion::Restore { .. } => {
+                        self.store_background_restore_result(
+                            id,
+                            BackgroundTaskResult::Failed(message.clone()),
+                        );
+                    }
+                }
+                final_message = message;
+                self.report_error(final_message.clone());
+            }
+        }
+        self.background_status = Some(BackgroundOperationStatus {
+            id,
+            kind,
+            state: final_state,
+            phase: final_phase,
+            message: final_message,
+            done: 1,
+            total: 1,
+            cancellable: false,
+        });
+        events.push(ControllerEvent::BackgroundOperationChanged);
+    }
+
+    fn install_background_canonical_store(
+        &mut self,
+        store: CanonicalLibrary,
+        library: Library,
+        prune_missing: bool,
+    ) {
+        let current_before = self.current_id();
+        let current_missing = current_before.is_some_and(|id| !library.contains(id));
+        let (queue, dropped) = if prune_missing {
+            filter_queue_for_library(self.player.queue().clone(), &library)
+        } else {
+            (self.player.queue().clone(), 0)
+        };
+        let missing_history: Vec<TrackId> = if prune_missing {
+            self.playback_history
+                .entries()
+                .filter(|(id, _)| !library.contains(*id))
+                .map(|(id, _)| id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.canonical_store = Some(store);
+        self.install_tracks_snapshot(snapshot(&library));
+        self.library_revision = self.library_revision.wrapping_add(1);
+        self.library = Some(library);
+        self.cancel_preload();
+        if prune_missing {
+            if current_missing {
+                self.abort_foreground_transition();
+                self.player.stop();
+                self.engine.stop();
+                self.engine_loaded = None;
+                self.engine_entry = None;
+                self.engine_session = None;
+                self.engine_loaded_session = None;
+                self.stream_info = None;
+                self.preloaded_entry = None;
+                self.reset_play_session_for_current(0);
+                self.outbox.push(ControllerEvent::PlaybackChanged);
+            }
+            if dropped > 0 || current_missing {
+                *self.player.queue_mut() = queue;
+                self.after_queue_change();
+            }
+            if !missing_history.is_empty() {
+                for id in missing_history {
+                    self.playback_history.remove(id);
+                }
+                self.history_generation = self.history_generation.wrapping_add(1);
+                self.persist_history();
+                self.outbox.push(ControllerEvent::HistoryChanged);
+            }
+        }
+        self.sync_default_queue();
+        self.outbox.push(ControllerEvent::LibraryChanged);
+    }
+
     pub fn poll(&mut self) -> Vec<ControllerEvent> {
         if self.shutdown {
             return Vec::new();
@@ -8125,6 +9008,7 @@ impl Controller {
             }
             _ => {}
         }
+        self.poll_background_operation(&mut events);
 
         let engine_events: Vec<EngineEvent> = {
             let receiver = self.engine.events();
@@ -8752,6 +9636,10 @@ impl Controller {
     }
 
     fn begin_scan_roots(&mut self, roots: Vec<PathBuf>) {
+        if let Err(message) = self.background_mutation_guard() {
+            self.report_error(message);
+            return;
+        }
         if self.scan_rx.is_some() {
             self.report_error("A library scan is already in progress.".to_owned());
             return;
@@ -9857,6 +10745,189 @@ fn save_library(library: &Library, path: &Path) -> Result<(), String> {
         .map_err(|err| format!("Could not save the library index: {err}"))
 }
 
+fn set_background_progress(
+    progress: &Arc<Mutex<BackgroundProgress>>,
+    phase: &str,
+    message: impl Into<String>,
+    done: usize,
+    total: usize,
+    cancellable: bool,
+) {
+    if let Ok(mut progress) = progress.lock() {
+        progress.phase = phase.to_owned();
+        progress.message = message.into();
+        progress.done = done;
+        progress.total = total;
+        progress.cancellable = cancellable;
+    }
+}
+
+fn reopen_background_store(
+    root: &Path,
+) -> (Option<CanonicalLibrary>, Option<Library>, Option<String>) {
+    match CanonicalLibrary::open(root) {
+        Ok(mut store) => {
+            let warning = store.take_cleanup_warning();
+            let library = store.runtime_library();
+            (Some(store), Some(library), warning)
+        }
+        Err(_) => (None, None, None),
+    }
+}
+
+fn run_background_import_job(
+    job: import::CanonicalImportJob,
+    cancel: &Arc<AtomicBool>,
+    progress: &Arc<Mutex<BackgroundProgress>>,
+) -> BackgroundImportOutcome {
+    let import::CanonicalImportJob {
+        library_root,
+        library_id,
+        generation,
+        requests,
+        updates,
+    } = job;
+    set_background_progress(
+        progress,
+        "Opening library",
+        "Opening the canonical library for publication…",
+        0,
+        1,
+        true,
+    );
+    if cancel.load(Ordering::Acquire) {
+        return BackgroundImportOutcome::Cancelled;
+    }
+    let mut store = match CanonicalLibrary::open(&library_root) {
+        Ok(store) => store,
+        Err(error) => {
+            return BackgroundImportOutcome::Failed {
+                message: format!("Could not open the canonical library for import: {error}"),
+                store: None,
+                library: None,
+                cleanup_warning: None,
+            };
+        }
+    };
+    if store.library_id() != library_id {
+        return BackgroundImportOutcome::Failed {
+            message: "The active library changed before the import was published; review again."
+                .to_owned(),
+            store: None,
+            library: None,
+            cleanup_warning: None,
+        };
+    }
+    if cancel.load(Ordering::Acquire) {
+        return BackgroundImportOutcome::Cancelled;
+    }
+    set_background_progress(
+        progress,
+        "Publishing catalogue",
+        "Publishing catalogue changes; the final transaction is atomic and cannot be cancelled.",
+        0,
+        1,
+        false,
+    );
+    match store.import_review_batch_cancellable(generation, requests, updates, cancel) {
+        Ok(Some(ids)) => {
+            let cleanup_warning = store.take_cleanup_warning();
+            let library = store.runtime_library();
+            BackgroundImportOutcome::Committed {
+                ids,
+                store,
+                library,
+                cleanup_warning,
+            }
+        }
+        Ok(None) => BackgroundImportOutcome::Cancelled,
+        Err(error) => {
+            let message = format!("Could not import tracks: {error}");
+            let (store, library, cleanup_warning) = reopen_background_store(&library_root);
+            BackgroundImportOutcome::Failed {
+                message,
+                store,
+                library,
+                cleanup_warning,
+            }
+        }
+    }
+}
+
+fn run_background_restore_job(
+    root: &Path,
+    library_id: &str,
+    generation: u64,
+    cancel: &Arc<AtomicBool>,
+    progress: &Arc<Mutex<BackgroundProgress>>,
+) -> BackgroundRestoreOutcome {
+    set_background_progress(
+        progress,
+        "Validating backup",
+        format!("Validating catalogue backup generation {generation}…"),
+        0,
+        1,
+        true,
+    );
+    if cancel.load(Ordering::Acquire) {
+        return BackgroundRestoreOutcome::Cancelled;
+    }
+    let mut store = match CanonicalLibrary::open(root) {
+        Ok(store) => store,
+        Err(error) => {
+            return BackgroundRestoreOutcome::Failed {
+                message: format!("Could not open the canonical library for restore: {error}"),
+                store: None,
+                library: None,
+                cleanup_warning: None,
+            };
+        }
+    };
+    if store.library_id() != library_id {
+        return BackgroundRestoreOutcome::Failed {
+            message: "The active library changed before the backup restore; reopen and try again."
+                .to_owned(),
+            store: None,
+            library: None,
+            cleanup_warning: None,
+        };
+    }
+    if cancel.load(Ordering::Acquire) {
+        return BackgroundRestoreOutcome::Cancelled;
+    }
+    set_background_progress(
+        progress,
+        "Restoring catalogue",
+        format!("Restoring catalogue backup generation {generation}; the final commit is atomic."),
+        1,
+        2,
+        true,
+    );
+    match store.restore_catalogue_backup_cancellable(generation, cancel) {
+        Ok(Some(())) => {
+            let cleanup_warning = store.take_cleanup_warning();
+            let library = store.runtime_library();
+            BackgroundRestoreOutcome::Committed {
+                store,
+                library,
+                cleanup_warning,
+            }
+        }
+        Ok(None) => BackgroundRestoreOutcome::Cancelled,
+        Err(error) => {
+            let message =
+                format!("Could not restore catalogue backup generation {generation}: {error}");
+            let (store, library, cleanup_warning) = reopen_background_store(root);
+            BackgroundRestoreOutcome::Failed {
+                message,
+                store,
+                library,
+                cleanup_warning,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -9873,7 +10944,8 @@ mod tests {
     use flux_library::QueueStore;
 
     use super::{
-        Accent, AudioDiagnostics, AudioOutputDevice, AudioRecoveryFactory, AudioStatus, Controller,
+        Accent, AudioDiagnostics, AudioOutputDevice, AudioRecoveryFactory, AudioStatus,
+        BackgroundOperationState, BackgroundTaskResult, BackgroundTestGate, Controller,
         ControllerEvent, CreateLibraryError, OpenedAudioOutput, PlaybackMode, PortableOpenError,
         ResourceState, ScanOutcome, SettingsStore, StorageMode, SwitchError, TrackMetadataEdit,
         ViewMode, ViewModePreferences, ViewSurface, create_canonical_library,
@@ -9913,6 +10985,9 @@ mod tests {
     /// exact and amplitude reveals the applied gain.
     fn write_dc_wav(dir: &Path, name: &str, frames: usize, value: f32) -> PathBuf {
         let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create wav parent");
+        }
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: 44_100,
@@ -20389,5 +21464,433 @@ mod tests {
         assert!(controller.track(id).is_some());
         assert_eq!(controller.clear_queue(), 0);
         controller.shutdown();
+    }
+    fn prepare_import_for(
+        controller: &Controller,
+        source: &Path,
+    ) -> (crate::ImportPlan, crate::PreparedImport) {
+        let request = import_request_for(controller, source);
+        let plan = crate::prepare_import_plan(
+            request,
+            Arc::new(Mutex::new(crate::ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(!plan.cancelled);
+        let prepared = crate::prepare_import_files(
+            &plan,
+            Arc::new(Mutex::new(crate::ImportProgress::default())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(!prepared.cancelled);
+        assert!(prepared.items.iter().all(|item| item.error.is_none()));
+        (plan, prepared)
+    }
+
+    fn wait_for_background_import(
+        controller: &mut Controller,
+        operation_id: u64,
+    ) -> (
+        Vec<ControllerEvent>,
+        BackgroundTaskResult<crate::ImportApplyReport>,
+    ) {
+        let mut events = Vec::new();
+        for _ in 0..10_000 {
+            events.extend(controller.poll());
+            if let Some((id, result)) = controller.take_background_import_result() {
+                assert_eq!(id, operation_id);
+                return (events, result);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("background import did not complete");
+    }
+
+    fn wait_for_background_restore(
+        controller: &mut Controller,
+        operation_id: u64,
+    ) -> (Vec<ControllerEvent>, BackgroundTaskResult<()>) {
+        let mut events = Vec::new();
+        for _ in 0..10_000 {
+            events.extend(controller.poll());
+            if let Some((id, result)) = controller.take_background_restore_result() {
+                assert_eq!(id, operation_id);
+                return (events, result);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("background restore did not complete");
+    }
+
+    #[test]
+    fn background_import_publication_keeps_reads_and_queue_responsive_then_commits() {
+        let dir = TempDir::new("background-import-success");
+        let (root, first_source) = canonical_track_fixture(&dir);
+        let (mut controller, _control) = boot_canonical_at(&root);
+        controller
+            .import_files(std::slice::from_ref(&first_source), false)
+            .expect("base import");
+        let base_id = controller.tracks()[0].0;
+        let artist_id = controller.track_artist_id(base_id).expect("artist");
+        controller.play_track(base_id);
+        let second_source = write_dc_wav(
+            &dir.path().join("external/Artist/Outside"),
+            "02 - Second.wav",
+            4_410,
+            0.3,
+        );
+        let (plan, prepared) = prepare_import_for(&controller, &second_source);
+        let gate = Arc::new(BackgroundTestGate::default());
+        controller.background_test_gate = Some(Arc::clone(&gate));
+        let operation_id = controller
+            .start_import_publication(&plan, &prepared)
+            .expect("start background import");
+        gate.wait_until_entered();
+        assert!(controller.is_background_operation_running());
+        let status = controller.background_operation().expect("running status");
+        assert_eq!(status.id, operation_id);
+        assert_eq!(status.state, BackgroundOperationState::Running);
+        assert!(status.cancellable);
+
+        // Foreground reads and queue interaction remain available while the
+        // worker is paused before publication.
+        assert!(controller.track(base_id).is_some());
+        assert_eq!(controller.search("song").len(), 1);
+        controller.enqueue_track(base_id).expect("queue while busy");
+        assert_eq!(controller.current_id(), Some(base_id));
+        // Conflicting library mutations fail visibly instead of racing disk.
+        let error = controller
+            .set_rating(base_id, Some(5), false)
+            .expect_err("mutation must be blocked while background job runs");
+        assert!(error.contains("background import publication"), "{error}");
+        assert!(
+            controller
+                .rename_artist(artist_id, "Blocked")
+                .expect_err("rename must be blocked")
+                .contains("background import publication")
+        );
+        assert!(matches!(
+            controller.switch_to_canonical(&root),
+            Err(SwitchError::BackgroundOperation)
+        ));
+        assert!(
+            controller
+                .start_import_publication(&plan, &prepared)
+                .is_err(),
+            "overlapping background operations are refused"
+        );
+        assert!(
+            controller.start_catalogue_backup_restore(1).is_err(),
+            "restore cannot overlap publication"
+        );
+
+        gate.release();
+        let (events, result) = wait_for_background_import(&mut controller, operation_id);
+        let report = match result {
+            BackgroundTaskResult::Completed(report) => report,
+            other => panic!("unexpected import result: {other:?}"),
+        };
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.failed, 0);
+        assert!(events.contains(&ControllerEvent::BackgroundOperationChanged));
+        assert!(events.contains(&ControllerEvent::LibraryChanged));
+        assert!(!controller.is_background_operation_running());
+        assert_eq!(controller.tracks().len(), 2);
+        assert_eq!(controller.current_id(), Some(base_id));
+        assert_eq!(
+            controller.background_operation().map(|status| status.state),
+            Some(BackgroundOperationState::Succeeded)
+        );
+        let imported = controller
+            .tracks()
+            .iter()
+            .find(|(id, _)| *id != base_id)
+            .map(|(id, _)| *id)
+            .expect("new track id");
+        assert!(controller.track(imported).is_some());
+        assert!(
+            controller
+                .search("second")
+                .iter()
+                .any(|(id, _)| *id == imported)
+        );
+        controller.shutdown();
+
+        let (reopened, _control) = boot_canonical_at(&root);
+        assert_eq!(reopened.tracks().len(), 2);
+        assert!(reopened.track(imported).is_some());
+        reopened.shutdown();
+    }
+
+    #[test]
+    fn background_import_cancel_before_commit_changes_nothing_and_can_retry_sync() {
+        let dir = TempDir::new("background-import-cancel");
+        let (root, first_source) = canonical_track_fixture(&dir);
+        let (mut controller, _control) = boot_canonical_at(&root);
+        controller
+            .import_files(std::slice::from_ref(&first_source), false)
+            .expect("base import");
+        let generation = controller.generation();
+        let second_source =
+            write_dc_wav(&dir.path().join("external"), "02 - Second.wav", 4_410, 0.3);
+        let (plan, prepared) = prepare_import_for(&controller, &second_source);
+        let gate = Arc::new(BackgroundTestGate::default());
+        controller.background_test_gate = Some(Arc::clone(&gate));
+        let operation_id = controller
+            .start_import_publication(&plan, &prepared)
+            .expect("start");
+        gate.wait_until_entered();
+        assert!(controller.cancel_background_operation());
+        assert_eq!(
+            controller.background_operation().map(|status| status.state),
+            Some(BackgroundOperationState::Cancelling)
+        );
+        assert!(
+            controller.cancel_background_operation(),
+            "cancel remains idempotently accepted while the worker is active"
+        );
+        gate.release();
+        let (events, result) = wait_for_background_import(&mut controller, operation_id);
+        assert_eq!(result, BackgroundTaskResult::Cancelled);
+        assert!(events.contains(&ControllerEvent::BackgroundOperationChanged));
+        assert_eq!(controller.tracks().len(), 1);
+        assert_eq!(controller.generation(), generation);
+        assert_eq!(
+            controller.background_operation().map(|status| status.state),
+            Some(BackgroundOperationState::Cancelled)
+        );
+        // The same reviewed files remain usable with a normal synchronous retry.
+        let report = controller
+            .apply_import_plan(&plan, &prepared)
+            .expect("sync retry after cancelled background publication");
+        assert_eq!(report.imported, 1);
+        assert_eq!(controller.tracks().len(), 2);
+        controller.shutdown();
+    }
+
+    #[test]
+    fn background_import_failure_rolls_back_and_reports_itemized_failure() {
+        let dir = TempDir::new("background-import-failure");
+        let (root, first_source) = canonical_track_fixture(&dir);
+        let (mut controller, _control) = boot_canonical_at(&root);
+        controller
+            .import_files(std::slice::from_ref(&first_source), false)
+            .expect("base import");
+        let generation = controller.generation();
+        let second_source =
+            write_dc_wav(&dir.path().join("external"), "02 - Second.wav", 4_410, 0.3);
+        let (plan, prepared) = prepare_import_for(&controller, &second_source);
+        let gate = Arc::new(BackgroundTestGate::default());
+        controller.background_test_gate = Some(Arc::clone(&gate));
+        let operation_id = controller
+            .start_import_publication(&plan, &prepared)
+            .expect("start");
+        gate.wait_until_entered();
+        // Change the prepared source after review but before the worker opens
+        // and commits. The canonical transaction must reject the batch with
+        // no partial track/entity publication.
+        fs::write(&second_source, b"changed source bytes after review").expect("mutate source");
+        gate.release();
+        let (events, result) = wait_for_background_import(&mut controller, operation_id);
+        let report = match result {
+            BackgroundTaskResult::Completed(report) => report,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        assert_eq!(report.imported, 0);
+        assert_eq!(report.updated, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(controller.tracks().len(), 1);
+        assert_eq!(controller.generation(), generation);
+        assert_eq!(
+            controller.background_operation().map(|status| status.state),
+            Some(BackgroundOperationState::Failed)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ControllerEvent::Error(message) if message.contains("source changed") || message.contains("import"))),
+            "{events:?}"
+        );
+        controller.shutdown();
+        let (reopened, _control) = boot_canonical_at(&root);
+        assert_eq!(reopened.tracks().len(), 1);
+        reopened.shutdown();
+    }
+
+    #[test]
+    fn background_backup_restore_prunes_stale_queue_history_and_reports_failure() {
+        let dir = TempDir::new("background-restore");
+        let (root, first_source) = canonical_track_fixture(&dir);
+        let (mut controller, _control) = boot_canonical_at(&root);
+        controller
+            .import_files(std::slice::from_ref(&first_source), false)
+            .expect("base import");
+        let a_id = controller.tracks()[0].0;
+        let artist = controller.track_artist_id(a_id).expect("artist");
+        controller
+            .rename_artist(artist, "Artist Before Restore")
+            .expect("rename");
+        let target_generation = controller.generation();
+        let second_source =
+            write_dc_wav(&dir.path().join("external"), "02 - Second.wav", 4_410, 0.3);
+        controller
+            .import_files(std::slice::from_ref(&second_source), false)
+            .expect("second import");
+        let b_id = controller
+            .tracks()
+            .iter()
+            .find(|(id, _)| *id != a_id)
+            .map(|(id, _)| *id)
+            .expect("second track");
+        controller.play_track(b_id);
+        controller.playback_history.record(b_id, 123_456);
+        let backups = controller.catalogue_backup_generations().expect("backups");
+        assert!(
+            backups.contains(&target_generation),
+            "backup generations {backups:?} should contain {target_generation}"
+        );
+        let gate = Arc::new(BackgroundTestGate::default());
+        controller.background_test_gate = Some(Arc::clone(&gate));
+        let operation_id = controller
+            .start_catalogue_backup_restore(target_generation)
+            .expect("start restore");
+        gate.wait_until_entered();
+        assert!(controller.is_background_operation_running());
+        assert!(controller.track(b_id).is_some());
+        assert!(
+            controller
+                .search("second")
+                .iter()
+                .any(|(id, _)| *id == b_id)
+        );
+        let deletion_plan = controller.plan_track_deletion(b_id).expect("plan");
+        let error = controller
+            .delete_track(&deletion_plan)
+            .expect_err("deletion must be blocked while restore runs");
+        assert!(
+            error.contains("background catalogue backup restore"),
+            "{error}"
+        );
+        gate.release();
+        let (events, result) = wait_for_background_restore(&mut controller, operation_id);
+        assert_eq!(result, BackgroundTaskResult::Completed(()));
+        assert!(events.contains(&ControllerEvent::LibraryChanged));
+        assert!(events.contains(&ControllerEvent::QueueChanged));
+        assert!(events.contains(&ControllerEvent::HistoryChanged));
+        assert!(events.contains(&ControllerEvent::PlaybackChanged));
+        assert!(controller.track(a_id).is_some());
+        assert!(controller.track(b_id).is_none());
+        assert_eq!(
+            controller
+                .track_artist_id(a_id)
+                .and_then(|id| controller.artist(id)),
+            Some(flux_library::Artist::new(
+                artist,
+                "Artist Before Restore".to_owned(),
+                Vec::new()
+            ))
+        );
+        assert_ne!(controller.current_id(), Some(b_id));
+        assert!(controller.playback_history.entry(b_id).is_none());
+        assert!(
+            controller
+                .player
+                .queue()
+                .entries()
+                .iter()
+                .all(|entry| entry.track() != b_id)
+        );
+        assert!(controller.search("second").is_empty());
+        assert_eq!(
+            controller.background_operation().map(|status| status.state),
+            Some(BackgroundOperationState::Succeeded)
+        );
+
+        // Invalid restore generation runs in the worker, fails cleanly, and
+        // leaves the active library unchanged.
+        let operation_id = controller
+            .start_catalogue_backup_restore(999_999)
+            .expect("start invalid restore");
+        let (events, result) = wait_for_background_restore(&mut controller, operation_id);
+        assert!(matches!(result, BackgroundTaskResult::Failed(_)));
+        assert_eq!(
+            controller.background_operation().map(|status| status.state),
+            Some(BackgroundOperationState::Failed)
+        );
+        assert!(
+            events.iter().any(
+                |event| matches!(event, ControllerEvent::Error(message) if message.contains("restore"))
+            ),
+            "{events:?}"
+        );
+        assert!(controller.track(a_id).is_some());
+        assert!(controller.track(b_id).is_none());
+        controller.shutdown();
+    }
+
+    #[test]
+    fn background_restore_cancel_before_commit_leaves_library_unchanged() {
+        let dir = TempDir::new("background-restore-cancel");
+        let (root, source) = canonical_track_fixture(&dir);
+        let (mut controller, _control) = boot_canonical_at(&root);
+        controller
+            .import_files(std::slice::from_ref(&source), false)
+            .expect("base import");
+        let a_id = controller.tracks()[0].0;
+        let artist = controller.track_artist_id(a_id).expect("artist");
+        controller
+            .rename_artist(artist, "Restore Target")
+            .expect("rename");
+        let target_generation = controller.generation();
+        let second_source =
+            write_dc_wav(&dir.path().join("external"), "02 - Second.wav", 4_410, 0.3);
+        controller
+            .import_files(std::slice::from_ref(&second_source), false)
+            .expect("second import");
+        let generation = controller.generation();
+        let gate = Arc::new(BackgroundTestGate::default());
+        controller.background_test_gate = Some(Arc::clone(&gate));
+        let operation_id = controller
+            .start_catalogue_backup_restore(target_generation)
+            .expect("start restore");
+        gate.wait_until_entered();
+        assert!(controller.cancel_background_operation());
+        gate.release();
+        let (_events, result) = wait_for_background_restore(&mut controller, operation_id);
+        assert_eq!(result, BackgroundTaskResult::Cancelled);
+        assert_eq!(controller.tracks().len(), 2);
+        assert_eq!(controller.generation(), generation);
+        assert_eq!(
+            controller
+                .tracks()
+                .iter()
+                .find(|(id, _)| *id == a_id)
+                .and_then(|(id, _)| controller.track_artist_id(*id)),
+            Some(artist)
+        );
+        controller.shutdown();
+    }
+
+    #[test]
+    fn shutdown_cancels_an_active_background_operation_before_commit() {
+        let dir = TempDir::new("background-shutdown");
+        let (root, first_source) = canonical_track_fixture(&dir);
+        let (mut controller, _control) = boot_canonical_at(&root);
+        controller
+            .import_files(std::slice::from_ref(&first_source), false)
+            .expect("base import");
+        let second_source =
+            write_dc_wav(&dir.path().join("external"), "02 - Second.wav", 4_410, 0.3);
+        let (plan, prepared) = prepare_import_for(&controller, &second_source);
+        let gate = Arc::new(BackgroundTestGate::default());
+        controller.background_test_gate = Some(Arc::clone(&gate));
+        controller
+            .start_import_publication(&plan, &prepared)
+            .expect("start");
+        gate.wait_until_entered();
+        gate.release();
+        controller.shutdown();
+        let (reopened, _control) = boot_canonical_at(&root);
+        assert_eq!(reopened.tracks().len(), 1);
+        reopened.shutdown();
     }
 }
