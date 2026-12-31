@@ -47,7 +47,7 @@ use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flux_core::{ArtistId, TrackId};
@@ -4378,7 +4378,27 @@ impl CanonicalLibrary {
         requests: Vec<CanonicalImportTrackRequest>,
         updates: Vec<CanonicalTrackMetadataUpdate>,
     ) -> Result<Vec<TrackId>, CanonicalError> {
+        let never_cancel = AtomicBool::new(false);
+        self.import_review_batch_cancellable(expected_generation, requests, updates, &never_cancel)?
+            .ok_or_else(|| {
+                CanonicalError::Invalid("import was cancelled before publication".to_owned())
+            })
+    }
+
+    /// Cancellable form of [`import_review_batch`]. Cancellation is observed
+    /// only before the transaction commit begins; `Ok(None)` means nothing was
+    /// written. Once commit begins the atomic transaction completes normally.
+    pub fn import_review_batch_cancellable(
+        &mut self,
+        expected_generation: u64,
+        requests: Vec<CanonicalImportTrackRequest>,
+        updates: Vec<CanonicalTrackMetadataUpdate>,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<TrackId>>, CanonicalError> {
         self.ensure_writable()?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         if expected_generation != self.catalog.generation {
             return Err(CanonicalError::Invalid(
                 "import plan is stale: catalogue generation changed; review again".to_owned(),
@@ -4403,6 +4423,9 @@ impl CanonicalLibrary {
             .collect::<HashSet<_>>();
 
         for request in requests {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             let source = request.source;
             let fingerprint = ContentFingerprint::of_file(&source)?;
             if request
@@ -4666,6 +4689,9 @@ impl CanonicalLibrary {
             ids.push(track_id);
         }
         for update in updates {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             let track = self.tracks.get(&update.track_id).cloned().ok_or_else(|| {
                 CanonicalError::Invalid(format!("track {} is not in the library", update.track_id))
             })?;
@@ -4841,9 +4867,12 @@ impl CanonicalLibrary {
         catalog.artists.sort_by_key(|entry| entry.id);
         catalog.albums.sort_by_key(|entry| entry.id);
         catalog.tracks.sort_by_key(|entry| entry.id);
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         self.commit_writes_with_cleanup(Some(catalog), writes, cleanup)?;
         self.reopen_after()?;
-        Ok(ids)
+        Ok(Some(ids))
     }
 
     /// Imports multiple reviewed tracks into an existing album as one canonical
@@ -6721,7 +6750,28 @@ impl CanonicalLibrary {
     /// itself reversible; failed validation leaves the active library
     /// untouched.
     pub fn restore_catalogue_backup(&mut self, generation: u64) -> Result<(), CanonicalError> {
+        let never_cancel = AtomicBool::new(false);
+        self.restore_catalogue_backup_cancellable(generation, &never_cancel)?
+            .ok_or_else(|| {
+                CanonicalError::Invalid(
+                    "backup restore was cancelled before publication".to_owned(),
+                )
+            })
+    }
+
+    /// Cancellable form of [`restore_catalogue_backup`]. Cancellation is
+    /// observed before validation and again after validation before the commit
+    /// begins; `Ok(None)` means no catalogue write occurred. Once commit
+    /// begins the atomic restore completes normally.
+    pub fn restore_catalogue_backup_cancellable(
+        &mut self,
+        generation: u64,
+        cancel: &AtomicBool,
+    ) -> Result<Option<()>, CanonicalError> {
         self.ensure_no_pending_transactions()?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         if generation >= self.catalog.generation {
             return Err(CanonicalError::Invalid(format!(
                 "backup generation {generation} is not older than current generation {}",
@@ -6760,6 +6810,9 @@ impl CanonicalLibrary {
         // creating a transaction. The current generation is replaced only by
         // the atomic catalogue commit below.
         let mut validated = Self::load(self.root.clone(), self.manifest.clone(), restored.clone())?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         self.commit_writes(Some(restored), Vec::new())?;
         // The validated snapshot is structurally identical to the reopened
         // state; only the committed generation/transaction identity changed.
@@ -6770,7 +6823,7 @@ impl CanonicalLibrary {
         validated.fail_scenario = self.fail_scenario;
         validated.last_cleanup_warning = self.last_cleanup_warning.take();
         *self = validated;
-        Ok(())
+        Ok(Some(()))
     }
 
     fn ensure_writable(&self) -> Result<(), CanonicalError> {
