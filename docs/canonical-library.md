@@ -2077,6 +2077,12 @@ that the worker completed.
 
 ### Measured performance
 
+M40 moves canonical import publication and retained catalogue-backup restore
+onto a shared Controller background operation with explicit busy-operation
+guards, progress/status events, pre-commit cancellation, bounded shutdown and
+GUI/TUI integration; measurements and lifecycle details are in
+[`m40-responsiveness.md`](m40-responsiveness.md).
+
 M39 adds the reproducible `flux-bench` synthetic harness and records
 10k/50k/100k-track baselines and after measurements in
 [`m39-performance.md`](m39-performance.md) with raw JSON under

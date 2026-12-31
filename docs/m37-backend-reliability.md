@@ -143,9 +143,12 @@ these tests and remain manual backlog items in
    publication boundaries are documented in
    [`m39-performance.md`](m39-performance.md). Moving long import/GC work off
    the UI thread remains a next priority.
-3. **Remaining hardening:** backup byte-budget/restore UX, optional
-   pre-journal-safety diagnostics, and any recovery issues reproduced by
-   physical/native validation.
+3. **Runtime background operations (completed in M40):** canonical import
+   publication and backup restore run off the UI thread with shared status,
+   pre-commit cancellation and bounded shutdown; see
+   [`m40-responsiveness.md`](m40-responsiveness.md). Remaining hardening
+   includes backup byte-budget/restore UX, optional pre-journal-safety
+   diagnostics, and recovery issues reproduced by physical/native validation.
 4. **Validation:** execute the M36/M37 manual checklist on real audio devices
    and Linux/Windows/macOS filesystems; convert reproducible platform failures
    into automated fixtures.

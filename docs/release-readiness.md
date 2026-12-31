@@ -384,6 +384,34 @@ measured results.
   load/background conditions; do not treat the tmpfs/shared-host numbers as
   native-platform thresholds.
 
+### M40 background-operation manual checks
+
+These checks are not executed by the deterministic suite. See
+[`m40-responsiveness.md`](m40-responsiveness.md) for architecture, benchmark
+evidence and limitations.
+
+- On a large native library (10k–100k tracks), start canonical import
+  publication and confirm playback, queue edits, search, navigation and
+  read-only views stay usable while the worker runs. Confirm conflicting
+  metadata/playlist/rating edits show the explicit busy error and do not touch
+  disk.
+- Test Cancel during the worker's pre-commit phase: confirm the operation
+  reports cancelled, no catalogue write occurred, the reviewed plan/draft
+  remains available for retry, and the UI returns to a consistent state.
+  Test a very large batch where cancellation is requested near commit and
+  confirm it finishes atomically with a clear message.
+- Observe progress/status and completion/failure notifications in both GUI and
+  TUI, including a source changed after review, a stale generation, library
+  close/shutdown during publication, and a second operation attempt while busy.
+- Run a background backup restore through the Controller API or a future UI
+  surface; confirm queue/history stale TrackIds are removed, current playback
+  stops safely when its track is restored away, and notifications reach the
+  frontend.
+- Run the background benchmark harness on the target native filesystem and
+  record peak RSS (including worker store duplication) plus load conditions.
+  Check that allocator-retained RSS returns to a stable bounded level across
+  repeated operations.
+
 ## Optional future enhancements
 
 - Configurable TUI keybindings.

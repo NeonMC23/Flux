@@ -295,6 +295,10 @@ New/updated regression coverage includes:
 
 ## Limitations and next priorities
 
+> **M40 follow-up:** background import publication and backup restoration are
+> implemented on the shared Controller with explicit lifecycle/cancellation and
+> frontend integration in [`m40-responsiveness.md`](m40-responsiveness.md).
+
 - Canonical open still validates one entity file per track; at 100k this is
   about 1.4–1.5 s under the captured release run. A persisted, versioned
   derived index would be a schema/consistency project and was not added.
