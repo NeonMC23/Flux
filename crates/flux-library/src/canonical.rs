@@ -2074,6 +2074,65 @@ fn catalog_committed(root: &Path, transaction_id: &str) -> Result<bool, Canonica
     Ok(catalog.transaction_id.as_deref() == Some(transaction_id))
 }
 
+fn live_catalogue_resource_paths(
+    root: &Path,
+    catalog: &CatalogDto,
+) -> Result<HashSet<String>, CanonicalError> {
+    let mut referenced = HashSet::new();
+    let mut add = |rel: RelPath| {
+        referenced.insert(rel.display_lossy());
+    };
+    let join = |base: &RelPath, name: &str| {
+        RelPath::from_utf8(&format!("{}/{}", base.display_lossy(), name))
+    };
+    add(canonical_rel_path(&catalog.ratings_path, "ratings")?);
+    for artist in &catalog.artists {
+        let base = canonical_rel_path(&artist.path, "artist")?;
+        reject_symlink_escape(root, &base)?;
+        add(join(&base, "artist.flux")?);
+        let dto: ArtistEntityDto =
+            read_json(&safe_join(root, &base)?.join("artist.flux"), "artist.flux")?;
+        if let Some(image) = dto.image {
+            add(join(&base, &image)?);
+        }
+    }
+    for album in &catalog.albums {
+        let base = canonical_rel_path(&album.path, "album")?;
+        reject_symlink_escape(root, &base)?;
+        add(join(&base, "album.flux")?);
+        let dto: AlbumEntityDto =
+            read_json(&safe_join(root, &base)?.join("album.flux"), "album.flux")?;
+        if let Some(cover) = dto.cover {
+            add(join(&base, &cover)?);
+        }
+    }
+    for playlist in &catalog.playlists {
+        add(canonical_rel_path(&playlist.path, "playlist")?);
+    }
+    for track in &catalog.tracks {
+        let audio = canonical_rel_path(&track.audio_path, "track audio")?;
+        let record = canonical_rel_path(&track.record_path, "track record")?;
+        reject_symlink_escape(root, &record)?;
+        let lyrics_dir = record
+            .display_lossy()
+            .rsplit_once('/')
+            .map_or("", |(dir, _)| dir)
+            .to_owned();
+        let dto: TrackEntityDto = read_json(&safe_join(root, &record)?, "track record")?;
+        add(audio);
+        add(record);
+        if let Some(lyrics) = dto.lyrics {
+            add(RelPath::from_utf8(&format!("{lyrics_dir}/{lyrics}"))?);
+        }
+        if let Some(artwork) = dto.artwork {
+            add(RelPath::from_utf8(&format!(
+                "{TRACK_ARTWORK_DIR_NAME}/{artwork}"
+            ))?);
+        }
+    }
+    Ok(referenced)
+}
+
 fn cleanup_one_path(
     root: &Path,
     journal: &JournalDto,
@@ -2083,16 +2142,13 @@ fn cleanup_one_path(
     if std::env::var_os("FLUX_TEST_ABORT_RECOVERY").is_some() {
         std::process::abort();
     }
-    // Never remove a path that the active catalogue still references.
+    // Never remove a path that any live catalogue resource references.
     let catalog_path = root.join(CATALOG_FILE_NAME);
     if catalog_path.exists() {
         let catalog: CatalogDto = read_json(&catalog_path, CATALOG_FILE_NAME)?;
         let text = target.display_lossy();
-        let referenced = catalog
-            .tracks
-            .iter()
-            .any(|track| track.audio_path == text || track.record_path == text);
-        if referenced || catalog.ratings_path == text {
+        let referenced = live_catalogue_resource_paths(root, &catalog)?;
+        if referenced.contains(&text) {
             return Err(CanonicalError::Transaction {
                 file: journal.transaction_id.clone(),
                 message: format!(
@@ -10245,6 +10301,197 @@ mod failure_matrix_tests {
         assert!(audio.is_file(), "referenced audio is never cleaned up");
         assert!(txn_dir.is_dir(), "unsafe journal is preserved");
         let _ = rel;
+    }
+
+    #[test]
+    fn cleanup_refuses_every_live_managed_resource_class() {
+        use super::{
+            CanonicalImportAlbumRef, CanonicalImportArtistRef, CanonicalImportAsset,
+            CanonicalImportTrackRequest,
+        };
+
+        let dir = TempDir::new("cleanup-reference-classes");
+        let root = dir.path().join("FluxLibrary");
+        let mut library = CanonicalLibrary::create(&root).expect("create");
+        let artist = library.create_artist("Artist", Vec::new()).expect("artist");
+        let artist_image = dir.write("source/image.png", b"\x89PNG\r\n\x1a\nartist");
+        library
+            .set_artist_image(artist, &artist_image, "png")
+            .expect("artist image");
+        let audio = dir.write("source/song.wav", b"keep audio");
+        let track_art = dir.write("source/track.png", b"\x89PNG\r\n\x1a\ntrack");
+        let album_art = dir.write("source/album.png", b"\x89PNG\r\n\x1a\nalbum");
+        let ids = library
+            .import_review_batch(
+                library.generation(),
+                vec![CanonicalImportTrackRequest {
+                    source: audio.clone(),
+                    title: "Song".to_owned(),
+                    credited_artists: vec![CanonicalImportArtistRef::Existing(artist)],
+                    owner_index: 0,
+                    album: CanonicalImportAlbumRef::ByName {
+                        title: "Album".to_owned(),
+                        release_type: ReleaseType::Album,
+                    },
+                    album_participants: Vec::new(),
+                    track_number: Some(1),
+                    disc_number: None,
+                    duration_ms: None,
+                    artwork: Some(CanonicalImportAsset {
+                        source: track_art.clone(),
+                        fingerprint: ContentFingerprint::of_file(&track_art).expect("track art"),
+                    }),
+                    album_artwork: Some(CanonicalImportAsset {
+                        source: album_art.clone(),
+                        fingerprint: ContentFingerprint::of_file(&album_art).expect("album art"),
+                    }),
+                    lyrics: Some("[00:01.00]lyrics".to_owned()),
+                    allow_duplicate_content: false,
+                    expected_source_fingerprint: Some(
+                        ContentFingerprint::of_file(&audio).expect("audio"),
+                    ),
+                }],
+                Vec::new(),
+            )
+            .expect("import with all resources");
+        let track = ids[0];
+        let album = library
+            .track(track)
+            .expect("track")
+            .album_id
+            .expect("album");
+        let playlist = library
+            .set_playlist(None, "Keep", vec![track])
+            .expect("playlist");
+        library
+            .set_rating(track, Some(5), true)
+            .expect("rating and favorite");
+        let resources = [
+            (
+                "track audio",
+                library.track_audio_path(track).expect("audio path"),
+            ),
+            (
+                "track record",
+                library.track_record_path(track).expect("record path"),
+            ),
+            (
+                "track lyrics",
+                library.track_lyrics_path(track).expect("lyrics path"),
+            ),
+            (
+                "track artwork",
+                root.join(TRACK_ARTWORK_DIR_NAME).join(
+                    library
+                        .track(track)
+                        .expect("track")
+                        .artwork
+                        .clone()
+                        .expect("art"),
+                ),
+            ),
+            (
+                "album record",
+                library
+                    .album_dir(album)
+                    .expect("album dir")
+                    .join("album.flux"),
+            ),
+            (
+                "album cover",
+                library.album_cover_path(album).expect("album cover"),
+            ),
+            (
+                "artist record",
+                library
+                    .artist_dir(artist)
+                    .expect("artist dir")
+                    .join("artist.flux"),
+            ),
+            (
+                "artist image",
+                library.artist_image_path(artist).expect("artist image"),
+            ),
+            (
+                "playlist",
+                library.playlist_path(playlist).expect("playlist path"),
+            ),
+            ("ratings", root.join(RATINGS_FILE_NAME)),
+        ];
+        for (label, path) in &resources {
+            assert!(path.is_file(), "{label} fixture exists: {}", path.display());
+        }
+        let generation = library.generation();
+        drop(library);
+
+        let catalog_path = root.join(CATALOG_FILE_NAME);
+        for (index, (label, path)) in resources.into_iter().enumerate() {
+            let relative = path
+                .strip_prefix(&root)
+                .expect("resource inside root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let txn = format!("txn-adversarial-{index}");
+            let mut catalog: serde_json::Value =
+                serde_json::from_slice(&fs::read(&catalog_path).expect("catalog"))
+                    .expect("catalog json");
+            catalog["transaction_id"] = serde_json::Value::from(txn.clone());
+            fs::write(
+                &catalog_path,
+                serde_json::to_vec_pretty(&catalog).expect("catalog bytes"),
+            )
+            .expect("catalog write");
+            let txn_dir = root.join(TRANSACTIONS_DIR_NAME).join(&txn);
+            fs::create_dir_all(&txn_dir).expect("transaction dir");
+            fs::write(
+                txn_dir.join("journal.flux"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "schema_version": 1,
+                    "kind": "flux-transaction",
+                    "transaction_id": txn,
+                    "operation": "catalogue-write",
+                    "state": "cleaning",
+                    "intended_generation": generation,
+                    "actions": [],
+                    "cleanup": [relative]
+                }))
+                .expect("journal bytes"),
+            )
+            .expect("journal write");
+
+            let mut reopened = CanonicalLibrary::open(&root)
+                .unwrap_or_else(|err| panic!("{label}: committed state stays readable: {err}"));
+            assert!(
+                reopened.take_cleanup_warning().is_some(),
+                "{label}: live resource cleanup must be refused"
+            );
+            assert!(
+                reopened.create_artist("Blocked", Vec::new()).is_err(),
+                "{label}: unresolved cleanup keeps writes blocked"
+            );
+            drop(reopened);
+            assert!(path.is_file(), "{label}: live resource must be preserved");
+            assert!(
+                txn_dir.is_dir(),
+                "{label}: refused journal must be preserved"
+            );
+            fs::remove_dir_all(&txn_dir).expect("remove adversarial journal for next case");
+        }
+
+        let mut catalog: serde_json::Value =
+            serde_json::from_slice(&fs::read(&catalog_path).expect("catalog"))
+                .expect("catalog json");
+        catalog
+            .as_object_mut()
+            .expect("catalog object")
+            .remove("transaction_id");
+        fs::write(
+            &catalog_path,
+            serde_json::to_vec_pretty(&catalog).expect("catalog bytes"),
+        )
+        .expect("catalog write");
+        CanonicalLibrary::open(&root)
+            .expect("library opens after adversarial journals are removed");
     }
 }
 
