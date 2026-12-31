@@ -1044,12 +1044,54 @@ impl EngineHandle {
         }
     }
 
+    /// Replaces this handle's output backend and worker after a fatal stream
+    /// failure or device loss. Settings (volume, crossfade) and the monotonic
+    /// load-session counter are preserved; the old worker is stopped and
+    /// joined before the replacement backend is opened. On failure the old
+    /// stream remains stopped and another reinitialize attempt is allowed.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Output`] when the replacement backend cannot be opened
+    /// or started.
+    pub fn reinitialize<F>(&mut self, make_backend: F) -> Result<(), EngineError>
+    where
+        F: FnOnce() -> Result<Box<dyn OutputBackend>, EngineError> + Send + 'static,
+    {
+        let volume = f32::from_bits(self.shared.gain_bits.load(Ordering::Relaxed));
+        let crossfade = self.crossfade_ms();
+        let next_session = self.next_session.load(Ordering::Relaxed);
+        self.shutdown_inner();
+        let fresh = match Self::spawn(make_backend) {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                // shutdown_inner advances the cancellation session; a failed
+                // replacement must not consume an observable load session.
+                self.next_session.store(next_session, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
+        fresh.set_volume(volume);
+        fresh.set_crossfade_ms(crossfade);
+        fresh.next_session.store(next_session, Ordering::Relaxed);
+        *self = fresh;
+        Ok(())
+    }
+
     /// Stops the backend and joins the worker thread.
     pub fn shutdown(mut self) {
         self.shutdown_inner();
     }
 
     fn shutdown_inner(&mut self) {
+        if self.worker.is_some() {
+            // Cancel any in-flight long seek/skip before asking the worker to
+            // shut down, so shutdown cannot wait for an entire seek to finish.
+            let session = self.next_session.fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .requested_session
+                .store(session, Ordering::Release);
+        }
         if let Some(worker) = self.worker.take() {
             let _ = self.commands.send(Command::Shutdown);
             let _ = worker.join();
@@ -1311,6 +1353,57 @@ struct PendingTransition {
     info: StreamInfo,
 }
 
+struct SkipResult {
+    skipped_frames: u64,
+    hit_eof: bool,
+}
+
+enum SkipOutcome {
+    Completed(SkipResult),
+    Cancelled,
+}
+
+/// Decodes and discards frames up to a seek target in bounded chunks. The
+/// cancellation check runs before every chunk so a newer command is observed
+/// without waiting for the entire seek to finish.
+fn skip_decoder_frames(
+    decoder: &mut dyn Decoder,
+    channels: usize,
+    source_frames: u64,
+    cancelled: impl Fn() -> bool,
+) -> Result<SkipOutcome, DecodeError> {
+    let channels = channels.max(1);
+    let mut skipped = 0u64;
+    let mut hit_eof = false;
+    while skipped < source_frames {
+        if cancelled() {
+            return Ok(SkipOutcome::Cancelled);
+        }
+        let want = (source_frames - skipped)
+            .min(DECODE_CHUNK_FRAMES as u64)
+            .max(1) as usize;
+        match decoder.next_chunk(want) {
+            Ok(samples) if samples.is_empty() => {
+                hit_eof = true;
+                break;
+            }
+            Ok(samples) => {
+                let frames = samples.len() / channels;
+                if frames == 0 {
+                    hit_eof = true;
+                    break;
+                }
+                skipped = skipped.saturating_add(frames as u64);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(SkipOutcome::Completed(SkipResult {
+        skipped_frames: skipped.min(source_frames),
+        hit_eof,
+    }))
+}
+
 /// Reopens the currently audible source at its present source-relative
 /// position after a queue mutation invalidated an already-installed
 /// (but not yet promoted) handoff. The generation bump flushes both the
@@ -1333,7 +1426,8 @@ fn resume_current_after_invalidation(
     staging: &mut Staging,
     tail: &mut VecDeque<f32>,
     current_generation: &mut u64,
-) -> Result<(), DecodeError> {
+    expected_session: u64,
+) -> Result<bool, DecodeError> {
     let output_rate = f64::from(config.sample_rate);
     let source_rate = f64::from(current.info.sample_rate);
     let position_frames = shared
@@ -1374,36 +1468,20 @@ fn resume_current_after_invalidation(
         *eof_reached = true;
         *staging = Staging::reset(&current.info, config, fade, target_output_frames);
         shared.gate_open.store(false, Ordering::Release);
-        return Ok(());
+        return Ok(true);
     }
 
     let mut dec = open_decoder(&current.path)?;
     let source_frames = (target.as_secs_f64() * source_rate).round() as u64;
     let channels = usize::from(current.info.channels);
-    let mut skipped = 0u64;
-    let mut hit_eof = false;
-    while skipped < source_frames {
-        let want = (source_frames - skipped)
-            .min(DECODE_CHUNK_FRAMES as u64)
-            .max(1) as usize;
-        match dec.next_chunk(want) {
-            Ok(samples) if samples.is_empty() => {
-                hit_eof = true;
-                break;
-            }
-            Ok(samples) => {
-                let frames = samples.len() / channels;
-                if frames == 0 {
-                    hit_eof = true;
-                    break;
-                }
-                skipped = skipped.saturating_add(frames as u64);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-
-    let actual_source_frames = skipped.min(source_frames);
+    let skip = match skip_decoder_frames(&mut *dec, channels, source_frames, || {
+        shared.requested_session.load(Ordering::Acquire) != expected_session
+    })? {
+        SkipOutcome::Completed(skip) => skip,
+        SkipOutcome::Cancelled => return Ok(false),
+    };
+    let hit_eof = skip.hit_eof;
+    let actual_source_frames = skip.skipped_frames;
     let actual_output_frames =
         (actual_source_frames as f64 / source_rate * output_rate).round() as u64;
     let actual_target_frames = if hit_eof {
@@ -1419,7 +1497,7 @@ fn resume_current_after_invalidation(
     *decoder = if hit_eof { None } else { Some(dec) };
     *staging = Staging::reset(&current.info, config, fade, actual_target_frames);
     shared.gate_open.store(false, Ordering::Release);
-    Ok(())
+    Ok(true)
 }
 
 /// The worker loop. Owns the backend, decoder, converter, and ring
@@ -1693,42 +1771,27 @@ fn run_worker<F>(
 
                     let source_frames = (target.as_secs_f64() * source_rate).round() as u64;
                     let channels = usize::from(info.channels);
-                    let mut skipped = 0u64;
-                    let mut hit_eof = false;
-                    while skipped < source_frames {
-                        let want = (source_frames - skipped)
-                            .min(DECODE_CHUNK_FRAMES as u64)
-                            .max(1) as usize;
-                        match dec.next_chunk(want) {
-                            Ok(samples) if samples.is_empty() => {
-                                hit_eof = true;
-                                break;
-                            }
-                            Ok(samples) => {
-                                let frames = samples.len() / channels;
-                                if frames == 0 {
-                                    hit_eof = true;
-                                    break;
-                                }
-                                skipped = skipped.saturating_add(frames as u64);
-                            }
-                            Err(error) => {
-                                playing = false;
-                                shared.gate_open.store(false, Ordering::Release);
-                                shared.decoder_errors.fetch_add(1, Ordering::Relaxed);
-                                ended_sent = true;
-                                eof_reached = true;
-                                send(EngineEvent::Error {
-                                    session: Some(session),
-                                    id: Some(id),
-                                    error: error.into(),
-                                });
-                                continue 'worker;
-                            }
+                    let skip = match skip_decoder_frames(&mut *dec, channels, source_frames, || {
+                        session != shared.requested_session.load(Ordering::Acquire)
+                    }) {
+                        Ok(SkipOutcome::Completed(skip)) => skip,
+                        Ok(SkipOutcome::Cancelled) => continue 'worker,
+                        Err(error) => {
+                            playing = false;
+                            shared.gate_open.store(false, Ordering::Release);
+                            shared.decoder_errors.fetch_add(1, Ordering::Relaxed);
+                            ended_sent = true;
+                            eof_reached = true;
+                            send(EngineEvent::Error {
+                                session: Some(session),
+                                id: Some(id),
+                                error: error.into(),
+                            });
+                            continue 'worker;
                         }
-                    }
-
-                    let actual_source_frames = skipped.min(source_frames);
+                    };
+                    let hit_eof = skip.hit_eof;
+                    let actual_source_frames = skip.skipped_frames;
                     let actual_output_frames =
                         (actual_source_frames as f64 / source_rate * output_rate).round() as u64;
                     let actual_target_frames = if hit_eof {
@@ -1775,7 +1838,7 @@ fn run_worker<F>(
                         let Some(track) = current.as_ref() else {
                             continue 'worker;
                         };
-                        if let Err(error) = resume_current_after_invalidation(
+                        match resume_current_after_invalidation(
                             &shared,
                             config,
                             track,
@@ -1790,19 +1853,24 @@ fn run_worker<F>(
                             &mut staging,
                             &mut tail,
                             &mut current_generation,
+                            current_session,
                         ) {
-                            playing = false;
-                            shared.gate_open.store(false, Ordering::Release);
-                            shared.decoder_errors.fetch_add(1, Ordering::Relaxed);
-                            ended_sent = true;
-                            eof_reached = true;
-                            prepared = None;
-                            send(EngineEvent::Error {
-                                session: Some(current_session),
-                                id: Some(track.id),
-                                error: error.into(),
-                            });
-                            continue 'worker;
+                            Ok(true) => {}
+                            Ok(false) => continue 'worker,
+                            Err(error) => {
+                                playing = false;
+                                shared.gate_open.store(false, Ordering::Release);
+                                shared.decoder_errors.fetch_add(1, Ordering::Relaxed);
+                                ended_sent = true;
+                                eof_reached = true;
+                                prepared = None;
+                                send(EngineEvent::Error {
+                                    session: Some(current_session),
+                                    id: Some(track.id),
+                                    error: error.into(),
+                                });
+                                continue 'worker;
+                            }
                         }
                     }
                     prepared = None;
@@ -1834,7 +1902,7 @@ fn run_worker<F>(
                         let Some(track) = current.as_ref() else {
                             continue 'worker;
                         };
-                        if let Err(error) = resume_current_after_invalidation(
+                        match resume_current_after_invalidation(
                             &shared,
                             config,
                             track,
@@ -1849,17 +1917,22 @@ fn run_worker<F>(
                             &mut staging,
                             &mut tail,
                             &mut current_generation,
+                            current_session,
                         ) {
-                            playing = false;
-                            shared.gate_open.store(false, Ordering::Release);
-                            shared.decoder_errors.fetch_add(1, Ordering::Relaxed);
-                            ended_sent = true;
-                            eof_reached = true;
-                            send(EngineEvent::Error {
-                                session: Some(current_session),
-                                id: Some(track.id),
-                                error: error.into(),
-                            });
+                            Ok(true) => {}
+                            Ok(false) => continue 'worker,
+                            Err(error) => {
+                                playing = false;
+                                shared.gate_open.store(false, Ordering::Release);
+                                shared.decoder_errors.fetch_add(1, Ordering::Relaxed);
+                                ended_sent = true;
+                                eof_reached = true;
+                                send(EngineEvent::Error {
+                                    session: Some(current_session),
+                                    id: Some(track.id),
+                                    error: error.into(),
+                                });
+                            }
                         }
                     }
                 }
@@ -2409,11 +2482,11 @@ mod tests {
     use flux_core::{QueueEntryId, TrackId};
 
     use super::{
-        EngineError, EngineEvent, EngineHandle, FormatConverter, SampleSource, Shared,
-        WAVEFORM_WINDOW, WaveformReader, gate_ready, mix_equal_power_tail,
+        EngineError, EngineEvent, EngineHandle, FormatConverter, SampleSource, Shared, SkipOutcome,
+        WAVEFORM_WINDOW, WaveformReader, gate_ready, mix_equal_power_tail, skip_decoder_frames,
     };
-    use crate::decode::{DecodeError, StreamInfo, open_decoder};
-    use crate::output::{FillCallback, NullControl, OutputBackend, OutputConfig};
+    use crate::decode::{DecodeError, Decoder, StreamInfo, open_decoder};
+    use crate::output::{FillCallback, NullControl, NullOutput, OutputBackend, OutputConfig};
 
     struct TempDir(PathBuf);
 
@@ -5522,6 +5595,228 @@ mod tests {
             engine.events().try_recv().is_err(),
             "duplicate fatal notifications must not flood the application"
         );
+        engine.shutdown();
+    }
+
+    struct CountingDecoder {
+        info: StreamInfo,
+        frames_left: u64,
+        calls: std::sync::Arc<AtomicU32>,
+        max_chunk: usize,
+    }
+
+    impl Decoder for CountingDecoder {
+        fn info(&self) -> &StreamInfo {
+            &self.info
+        }
+
+        fn next_chunk(&mut self, max_frames: usize) -> Result<Vec<f32>, DecodeError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let frames = self
+                .frames_left
+                .min(max_frames as u64)
+                .min(self.max_chunk as u64) as usize;
+            self.frames_left -= frames as u64;
+            Ok(vec![0.0; frames])
+        }
+    }
+
+    #[test]
+    fn long_seek_skip_is_cancellable_between_bounded_chunks() {
+        let info = StreamInfo {
+            sample_rate: 44_100,
+            channels: 1,
+            duration: None,
+        };
+        let mut decoder = CountingDecoder {
+            info,
+            frames_left: 1_000_000,
+            calls: std::sync::Arc::new(AtomicU32::new(0)),
+            max_chunk: 1_000,
+        };
+        let calls = std::sync::Arc::clone(&decoder.calls);
+        let outcome = skip_decoder_frames(&mut decoder, 1, 1_000_000, || {
+            calls.load(Ordering::Relaxed) >= 3
+        })
+        .expect("skip");
+        assert!(matches!(outcome, SkipOutcome::Cancelled));
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            3,
+            "cancellation checked before each chunk"
+        );
+        assert!(
+            decoder.frames_left > 990_000,
+            "cancelled seek must not keep skipping remaining frames"
+        );
+
+        let mut decoder = CountingDecoder {
+            info,
+            frames_left: 10_000,
+            calls: std::sync::Arc::new(AtomicU32::new(0)),
+            max_chunk: 1_000,
+        };
+        let outcome = skip_decoder_frames(&mut decoder, 1, 3_500, || false).expect("skip");
+        match outcome {
+            SkipOutcome::Completed(result) => {
+                assert_eq!(result.skipped_frames, 3_500);
+                assert!(!result.hit_eof);
+            }
+            SkipOutcome::Cancelled => panic!("not cancelled"),
+        }
+    }
+
+    fn write_sparse_silent_wav(path: &std::path::Path, sample_rate: u32, frames: u32) {
+        let data_len = frames.checked_mul(2).expect("test PCM length");
+        let mut header = Vec::with_capacity(44);
+        header.extend(b"RIFF");
+        header.extend((36 + data_len).to_le_bytes());
+        header.extend(b"WAVEfmt ");
+        header.extend(16u32.to_le_bytes());
+        header.extend(1u16.to_le_bytes());
+        header.extend(1u16.to_le_bytes());
+        header.extend(sample_rate.to_le_bytes());
+        header.extend((sample_rate * 2).to_le_bytes());
+        header.extend(2u16.to_le_bytes());
+        header.extend(16u16.to_le_bytes());
+        header.extend(b"data");
+        header.extend(data_len.to_le_bytes());
+        let file = fs::File::create(path).expect("create sparse wav");
+        file.set_len(44 + u64::from(data_len))
+            .expect("sparse length");
+        let mut file = file;
+        std::io::Write::write_all(&mut file, &header).expect("wav header");
+    }
+
+    #[test]
+    fn stop_during_long_seek_is_observed_without_waiting_for_all_skipped_frames() {
+        let dir = TempDir::new("long-seek-stop");
+        let path = dir.0.join("long.wav");
+        // Ten minutes of mono PCM: the seek target is ~26 million frames in,
+        // but Stop must cancel the skip after at most one bounded decode chunk.
+        write_sparse_silent_wav(&path, 44_100, 44_100 * 600);
+        let (engine, _control) = EngineHandle::spawn_null(44_100, 1);
+        engine.load(TrackId::new(1), path);
+        let loaded = collect_events_until(&engine, |event| {
+            matches!(
+                event,
+                EngineEvent::Loaded { .. } | EngineEvent::Error { .. }
+            )
+        });
+        assert!(matches!(loaded.last(), Some(EngineEvent::Loaded { .. })));
+        let _ = engine.seek(Duration::from_secs(590));
+        engine.stop();
+        let events = collect_events_until(&engine, |event| matches!(event, EngineEvent::Stopped));
+        assert!(
+            matches!(events.last(), Some(EngineEvent::Stopped)),
+            "Stop must overtake the obsolete seek: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Error { .. }))
+        );
+        assert_eq!(engine.position(), Duration::ZERO);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn failed_output_handle_reinitializes_preserving_settings_and_sessions() {
+        struct FatalBackend {
+            config: OutputConfig,
+        }
+
+        impl OutputBackend for FatalBackend {
+            fn config(&self) -> OutputConfig {
+                self.config
+            }
+
+            fn start(
+                &mut self,
+                _fill: Box<dyn FillCallback>,
+                mut on_issue: Box<dyn FnMut(crate::output::OutputIssue) + Send>,
+            ) -> Result<(), EngineError> {
+                on_issue(crate::output::OutputIssue::Fatal(
+                    "simulated initial device loss".to_owned(),
+                ));
+                Ok(())
+            }
+
+            fn stop(&mut self) {}
+        }
+
+        let dir = TempDir::new("engine-reinitialize");
+        let path = write_dc_wav(&dir, "tone.wav", 44_100, 4_410, 0.4);
+        let config = OutputConfig {
+            sample_rate: 44_100,
+            channels: 1,
+        };
+        let mut engine = EngineHandle::spawn(move || {
+            Ok(Box::new(FatalBackend { config }) as Box<dyn OutputBackend>)
+        })
+        .expect("fatal backend starts");
+        let event = engine
+            .events()
+            .recv_timeout(Duration::from_secs(1))
+            .expect("fatal notice");
+        assert!(matches!(event, EngineEvent::Error { .. }));
+        assert!(engine.diagnostics().output_failed);
+        engine.set_volume(0.5);
+        assert_eq!(engine.set_crossfade_ms(750), 750);
+        let first_session = engine.load(TrackId::new(1), path.clone());
+        assert_eq!(first_session, 1);
+        let next_before = engine.next_session.load(Ordering::Relaxed);
+
+        // A failed reopen leaves the handle stopped but retryable.
+        assert!(
+            engine
+                .reinitialize(|| Err(EngineError::Output("no replacement device".to_owned())))
+                .is_err()
+        );
+        let (control_tx, control_rx) = std::sync::mpsc::channel::<NullControl>();
+        engine
+            .reinitialize(move || {
+                let (backend, control) = NullOutput::new(44_100, 1);
+                let _ = control_tx.send(control);
+                Ok(Box::new(backend) as Box<dyn OutputBackend>)
+            })
+            .expect("reinitialize with a fresh backend");
+        let control = control_rx.recv().expect("null control");
+        assert_eq!(engine.output_config(), config);
+        assert!(!engine.diagnostics().output_failed);
+        assert_eq!(engine.crossfade_ms(), 750);
+        assert!(
+            (f32::from_bits(engine.shared.gain_bits.load(Ordering::Relaxed)) - 0.5).abs() < 1e-6
+        );
+        assert_eq!(engine.next_session.load(Ordering::Relaxed), next_before);
+        let second_session = engine.load(TrackId::new(2), path);
+        assert_eq!(
+            second_session, next_before,
+            "load sessions stay monotonic across reinitialization"
+        );
+        let loaded =
+            collect_events_until(&engine, |event| matches!(event, EngineEvent::Loaded { .. }));
+        assert!(matches!(
+            loaded.last(),
+            Some(EngineEvent::Loaded { id, .. }) if *id == TrackId::new(2)
+        ));
+        engine.play();
+        start_playing(&engine, &control);
+        let events = drive_until(&engine, &control, |event| {
+            matches!(
+                event,
+                EngineEvent::TrackEnded { .. } | EngineEvent::Error { .. }
+            )
+        });
+        assert!(matches!(
+            events.last(),
+            Some(EngineEvent::TrackEnded { .. })
+        ));
+        let peak = control
+            .captured()
+            .iter()
+            .fold(0.0f32, |max, sample| max.max(sample.abs()));
+        assert!((peak - 0.2).abs() < 0.02, "gain was not preserved: {peak}");
         engine.shutdown();
     }
 
