@@ -59,9 +59,9 @@ use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use flux_app::{
     AlbumId, AlbumTransferPlan, ArtistDeletionDecision, ArtistDeletionDestination,
     ArtistDeletionPlan, AudioOutputDevice, AudioStatus, CandidateStatus, CanonicalMigrationPlan,
-    Controller, ImportAlbumTarget, ImportDecision, OpenedAudioOutput, PlaylistId, ReconcileReport,
-    ReleaseType, SmartCollection, StorageMode, TrackDeletionPlan, TrackMetadataEdit, TrackMovePlan,
-    WaveformScope, format_duration, is_track_playable,
+    Controller, ControllerEvent, ImportAlbumTarget, ImportDecision, OpenedAudioOutput, PlaylistId,
+    ReconcileReport, ReleaseType, SmartCollection, StorageMode, TrackDeletionPlan,
+    TrackMetadataEdit, TrackMovePlan, WaveformScope, format_duration, is_track_playable,
 };
 use flux_core::{APP_VERSION, ArtistId, PlaybackState, Track, TrackId};
 
@@ -401,6 +401,7 @@ struct RowsCache {
     session: u64,
     revision: u64,
     generation: u64,
+    history_generation: u64,
     view: View,
     detail: Option<Detail>,
     collection: Option<SmartCollection>,
@@ -587,10 +588,12 @@ impl Tui {
         let session = self.controller.library_session();
         let revision = self.controller.library_revision();
         let generation = self.controller.generation();
+        let history_generation = self.controller.history_generation();
         if let Some(cache) = self.rows_cache.borrow().as_ref()
             && cache.session == session
             && cache.revision == revision
             && cache.generation == generation
+            && cache.history_generation == history_generation
             && cache.view == self.view
             && cache.detail == self.detail
             && cache.collection == self.active_collection
@@ -612,6 +615,7 @@ impl Tui {
             session,
             revision,
             generation,
+            history_generation,
             view: self.view,
             detail: self.detail,
             collection: self.active_collection,
@@ -1638,11 +1642,24 @@ impl Tui {
         );
     }
 
+    fn apply_controller_events(&mut self, events: Vec<ControllerEvent>) {
+        let invalidate_rows = events.iter().any(|event| {
+            matches!(
+                event,
+                ControllerEvent::LibraryChanged | ControllerEvent::HistoryChanged
+            )
+        });
+        if invalidate_rows {
+            *self.rows_cache.borrow_mut() = None;
+        }
+    }
+
     fn event_loop(&mut self, out: &mut impl Write) -> std::io::Result<()> {
         loop {
             self.poll_import_worker();
             self.poll_audio_workers();
-            self.controller.poll();
+            let events = self.controller.poll();
+            self.apply_controller_events(events);
             self.draw(out)?;
             let active_visualizer = self.viz_visible
                 && self.layout != LayoutMode::Compact
@@ -6637,6 +6654,56 @@ mod tests {
         key(&mut tui, KeyCode::Char('S'));
         type_text(&mut tui, "-");
         assert!(tui.controller.track_lyrics(track).is_none());
+        tui.controller.shutdown();
+    }
+
+    #[test]
+    fn controller_library_and_history_events_invalidate_tui_rows() {
+        let dir = TempDir::new("tui-event-invalidation");
+        let mut tui = tui(&dir);
+        let _ = tui.view_rows();
+        assert!(tui.rows_cache.borrow().is_some());
+        tui.apply_controller_events(vec![flux_app::ControllerEvent::HistoryChanged]);
+        assert!(
+            tui.rows_cache.borrow().is_none(),
+            "HistoryChanged must invalidate cached rows"
+        );
+        let _ = tui.view_rows();
+        tui.apply_controller_events(vec![flux_app::ControllerEvent::LibraryChanged]);
+        assert!(
+            tui.rows_cache.borrow().is_none(),
+            "LibraryChanged must invalidate cached rows"
+        );
+        tui.controller.shutdown();
+    }
+
+    #[test]
+    fn tui_uses_shared_preflight_before_copying() {
+        let dir = TempDir::new("tui-shared-preflight");
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(&root).expect("root");
+        let source_dir = dir.path().join("Artist/Album");
+        std::fs::create_dir_all(&source_dir).expect("source");
+        let source = source_dir.join("song.wav");
+        std::fs::write(&source, minimal_wav()).expect("source");
+        let mut tui = tui(&dir);
+        key(&mut tui, KeyCode::Char('C'));
+        type_path(&mut tui, &root);
+        key(&mut tui, KeyCode::Char('i'));
+        type_path(&mut tui, &source);
+        wait_for_mode(&mut tui, Mode::ImportReview);
+        std::fs::remove_file(&source).expect("source disappears after review");
+        tui.prepare_reviewed_import();
+        assert_eq!(tui.mode, Mode::ImportReview);
+        assert!(
+            tui.import_ui
+                .as_ref()
+                .and_then(|ui| ui.error.as_deref())
+                .is_some_and(|error| error.contains("preflight")),
+            "{:?}",
+            tui.import_ui.as_ref().and_then(|ui| ui.error.as_deref())
+        );
+        assert_eq!(tui.controller.tracks().len(), 0);
         tui.controller.shutdown();
     }
 
