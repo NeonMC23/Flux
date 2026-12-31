@@ -75,6 +75,11 @@ pub const RATINGS_FILE_NAME: &str = "ratings.flux";
 pub const TRANSACTIONS_DIR_NAME: &str = "transactions";
 /// Recovery backup directory.
 pub const BACKUPS_DIR_NAME: &str = "backups";
+/// Number of generation-specific catalogue backups retained. The newest
+/// `N` generations are kept alongside `catalog.flux.bak`; older generation
+/// snapshots are pruned only after a successful commit/open with no active
+/// transaction directories.
+pub const CANONICAL_BACKUP_RETENTION: usize = 5;
 /// Artists directory.
 pub const ARTISTS_DIR_NAME: &str = "artists";
 /// Playlists directory.
@@ -1299,6 +1304,11 @@ impl CanonicalLibrary {
         if needs_migration {
             library.upgrade_schema_metadata()?;
         }
+        if library.last_cleanup_warning.is_none() {
+            // Retention is auxiliary housekeeping: failure to prune never
+            // fails open or discards data, and the next commit/open retries.
+            let _ = library.prune_catalogue_backups();
+        }
         Ok(library)
     }
 
@@ -2036,6 +2046,36 @@ fn write_journal(root: &Path, journal: &JournalDto) -> Result<(), CanonicalError
     write_atomic(&dir.join("journal.flux"), &bytes)
 }
 
+/// Restores a backed-up target through a synced sibling temp + rename while
+/// leaving the transaction backup intact. A failed rollback can therefore be
+/// retried after the path is writable without losing the only old copy.
+fn restore_target_from_backup(backup: &Path, target: &Path) -> Result<(), CanonicalError> {
+    static RESTORE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut temp_name = target.as_os_str().to_os_string();
+    temp_name.push(format!(
+        ".flux-restore.tmp.{}.{}",
+        std::process::id(),
+        RESTORE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let temp = PathBuf::from(temp_name);
+    let result = (|| -> Result<(), CanonicalError> {
+        fs::copy(backup, &temp)?;
+        sync_file(&temp)?;
+        fs::rename(&temp, target)?;
+        if let Some(parent) = target.parent() {
+            sync_directory(parent)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
 fn recover_one_transaction(
     root: &Path,
     txn_dir: &Path,
@@ -2049,10 +2089,15 @@ fn recover_one_transaction(
             Some(backup) => {
                 let backup = txn_dir.join(backup);
                 if backup.exists() {
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::rename(backup, target)?;
+                    restore_target_from_backup(&backup, &target)?;
+                } else if journal.state != JournalState::Prepared {
+                    return Err(CanonicalError::Transaction {
+                        file: journal.transaction_id.clone(),
+                        message: format!(
+                            "journal backup {} is missing after preparation; preserving files for recovery",
+                            backup.display()
+                        ),
+                    });
                 }
             }
             None if !action.existed => {
@@ -2179,6 +2224,31 @@ fn cleanup_committed_paths(root: &Path, journal: &JournalDto) -> Result<(), Cano
     Ok(())
 }
 
+/// A directory without a final journal can only be an interrupted setup on
+/// current builds (the journal is now written before any backup/staging work)
+/// or an older build's preparation phase. Nothing outside the transaction
+/// directory has been changed in either case. Unknown files are preserved for
+/// inspection rather than deleted.
+fn pre_journal_directory_is_safe_to_discard(txn_dir: &Path) -> Result<bool, CanonicalError> {
+    let mut safe = true;
+    for entry in fs::read_dir(txn_dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            safe = false;
+            break;
+        };
+        let known =
+            file_type.is_file() && (name == "journal.flux.tmp" || name.starts_with("backup-"));
+        if !known {
+            safe = false;
+            break;
+        }
+    }
+    Ok(safe)
+}
+
 fn recover_transactions(
     root: &Path,
     library_id: &str,
@@ -2198,6 +2268,18 @@ fn recover_transactions(
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         let journal_path = entry.path().join("journal.flux");
+        if !journal_path.exists() {
+            if pre_journal_directory_is_safe_to_discard(&entry.path())? {
+                let _ = fs::remove_dir_all(entry.path());
+                let _ = sync_directory(&dir);
+                continue;
+            }
+            return Err(CanonicalError::Transaction {
+                file: name,
+                message: "transaction directory has no journal and contains unrecognized files; preserving it for inspection"
+                    .to_owned(),
+            });
+        }
         let journal: JournalDto = read_json(&journal_path, &format!("{name}/journal.flux"))
             .map_err(|err| CanonicalError::Transaction {
                 file: name.clone(),
@@ -2274,10 +2356,15 @@ fn recover_transactions(
                 Some(backup) => {
                     let backup = entry.path().join(backup);
                     if backup.exists() {
-                        if let Some(parent) = target.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::rename(backup, target)?;
+                        restore_target_from_backup(&backup, &target)?;
+                    } else if journal.state != JournalState::Prepared {
+                        return Err(CanonicalError::Transaction {
+                            file: name.clone(),
+                            message: format!(
+                                "journal backup {} is missing after preparation; preserving files for recovery",
+                                backup.display()
+                            ),
+                        });
                     }
                 }
                 None if !action.existed => {
@@ -3174,12 +3261,10 @@ impl CanonicalLibrary {
         transaction_id: &str,
         original: CanonicalError,
     ) -> CanonicalError {
-        // A journal, even one whose durability sync reported an error, is a
-        // recovery authority. Never delete it based on an ambiguous setup
-        // failure.
-        if txn_dir.join("journal.flux").exists() {
-            return original;
-        }
+        // Setup failure happens before any staging or publication: the
+        // journal and backups exist only inside this private transaction
+        // directory. Removing the whole directory is the same rollback the
+        // next open would perform, and keeps the live library writable.
         let cleanup = (|| -> Result<(), CanonicalError> {
             match fs::remove_dir_all(txn_dir) {
                 Ok(()) => {}
@@ -3271,28 +3356,13 @@ impl CanonicalLibrary {
                 reject_symlink_escape(&self.root, &write.target)?;
                 let target = safe_join(&self.root, &write.target)?;
                 let existed = target.exists();
-                let backup = if existed {
-                    let name = format!("backup-{index}");
-                    let backup_path = txn_dir.join(&name);
-                    fs::copy(&target, &backup_path).map_err(|err| {
-                        io_context("could not back up existing resource", &target, err)
-                    })?;
-                    sync_file(&backup_path).map_err(|err| {
-                        canonical_context("could not sync backup", &backup_path, err)
-                    })?;
-                    Some(name)
-                } else {
-                    None
-                };
                 actions.push(JournalActionDto {
                     target: write.target.display_lossy(),
                     existed,
-                    backup,
+                    backup: existed.then(|| format!("backup-{index}")),
                     staged_source: Some(format!("staging-{index}")),
                 });
             }
-            sync_directory(&txn_dir)?;
-            self.maybe_fail(TransactionFailPoint::AfterBackups)?;
             let journal = JournalDto {
                 schema_version: CANONICAL_SCHEMA_VERSION,
                 kind: JOURNAL_KIND.to_owned(),
@@ -3304,6 +3374,10 @@ impl CanonicalLibrary {
                 cleanup: cleanup.iter().map(RelPath::display_lossy).collect(),
             };
             self.maybe_fail(TransactionFailPoint::BeforeJournalWrite)?;
+            // The journal is the recovery authority and must exist before
+            // backups, staging, or publication can create any other artifact.
+            // A crash before this point leaves only a provably harmless setup
+            // directory that recovery may discard.
             write_journal(&self.root, &journal)?;
             Ok(journal)
         })();
@@ -3318,6 +3392,35 @@ impl CanonicalLibrary {
             }
         };
         self.maybe_fail(TransactionFailPoint::AfterJournal)?;
+        let backup_result = (|| -> Result<(), CanonicalError> {
+            for action in &journal.actions {
+                let Some(backup) = &action.backup else {
+                    continue;
+                };
+                let target = safe_join(
+                    &self.root,
+                    &canonical_rel_path(&action.target, "transaction journal")?,
+                )?;
+                let backup_path = txn_dir.join(backup);
+                fs::copy(&target, &backup_path).map_err(|err| {
+                    io_context("could not back up existing resource", &target, err)
+                })?;
+                sync_file(&backup_path)
+                    .map_err(|err| canonical_context("could not sync backup", &backup_path, err))?;
+            }
+            sync_directory(&txn_dir)?;
+            self.maybe_fail(TransactionFailPoint::AfterBackups)?;
+            Ok(())
+        })();
+        if let Err(err) = backup_result {
+            let interrupted = self.fail_scenario.is_some_and(|failure| {
+                failure.point == TransactionFailPoint::AfterBackups && failure.interrupt
+            });
+            if interrupted {
+                return Err(err);
+            }
+            return Err(self.cleanup_incomplete_transaction_setup(&txn_dir, &transaction_id, err));
+        }
 
         let mut interrupted = false;
         let result = (|| -> Result<(), CanonicalError> {
@@ -3420,7 +3523,7 @@ impl CanonicalLibrary {
             let catalog_path = self.root.join(CATALOG_FILE_NAME);
             if catalog_path.exists() {
                 let prior = fs::read(&catalog_path)?;
-                let backup_name = format!("catalog-gen-{}.flux", self.catalog.generation);
+                let backup_name = catalog_backup_file_name(self.catalog.generation);
                 write_atomic(&self.root.join(BACKUPS_DIR_NAME).join(backup_name), &prior)?;
                 write_atomic(&self.root.join(CATALOG_BACKUP_FILE_NAME), &prior)?;
             }
@@ -3466,6 +3569,7 @@ impl CanonicalLibrary {
             Ok(()) => {
                 let _ = fs::remove_dir_all(&txn_dir);
                 let _ = sync_directory(&self.root.join(TRANSACTIONS_DIR_NAME));
+                let _ = self.prune_catalogue_backups();
                 Ok(())
             }
             Err(err) => {
@@ -6153,6 +6257,115 @@ impl CanonicalLibrary {
         Ok(())
     }
 
+    /// Generation-specific catalogue backups present in `backups/`, in
+    /// ascending generation order. Unrelated files are ignored.
+    pub fn catalogue_backup_generations(&self) -> Result<Vec<u64>, CanonicalError> {
+        let dir = self.root.join(BACKUPS_DIR_NAME);
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut generations = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if let Some(generation) = parse_catalog_backup_generation(name) {
+                generations.push(generation);
+            }
+        }
+        generations.sort_unstable();
+        Ok(generations)
+    }
+
+    /// Prunes generation-specific catalogue backups beyond the documented
+    /// retention bound. Refuses while any transaction directory exists, keeps
+    /// the newest `CANONICAL_BACKUP_RETENTION` (at least one), never touches
+    /// `catalog.flux.bak`, the live catalogue, or unrelated files, and syncs
+    /// the backup directory after partial deletion so an interruption simply
+    /// lets the next invocation continue deterministically.
+    pub fn prune_catalogue_backups(&mut self) -> Result<usize, CanonicalError> {
+        self.ensure_no_pending_transactions()?;
+        let generations = self.catalogue_backup_generations()?;
+        let retention = CANONICAL_BACKUP_RETENTION.max(1);
+        if generations.len() <= retention {
+            return Ok(0);
+        }
+        let keep_from = generations.len() - retention;
+        let dir = self.root.join(BACKUPS_DIR_NAME);
+        let mut removed = 0;
+        for generation in generations.into_iter().take(keep_from) {
+            let name = catalog_backup_file_name(generation);
+            let rel = RelPath::from_utf8(&format!("{BACKUPS_DIR_NAME}/{name}"))?;
+            reject_symlink_escape(&self.root, &rel)?;
+            let path = safe_join(&self.root, &rel)?;
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if removed > 0 {
+            sync_directory(&dir)?;
+        }
+        Ok(removed)
+    }
+
+    /// Restores one generation-specific catalogue backup through the normal
+    /// canonical transaction. The backup is validated against the current
+    /// manifest, schema, entity records and resource layout before any write.
+    /// The current catalogue is backed up by that transaction, so a restore is
+    /// itself reversible; failed validation leaves the active library
+    /// untouched.
+    pub fn restore_catalogue_backup(&mut self, generation: u64) -> Result<(), CanonicalError> {
+        self.ensure_no_pending_transactions()?;
+        if generation >= self.catalog.generation {
+            return Err(CanonicalError::Invalid(format!(
+                "backup generation {generation} is not older than current generation {}",
+                self.catalog.generation
+            )));
+        }
+        let name = catalog_backup_file_name(generation);
+        let rel = RelPath::from_utf8(&format!("{BACKUPS_DIR_NAME}/{name}"))?;
+        reject_symlink_escape(&self.root, &rel)?;
+        let path = safe_join(&self.root, &rel)?;
+        let restored: CatalogDto = read_json(&path, &rel.display_lossy())?;
+        check_header(
+            restored.schema_version,
+            &restored.kind,
+            &rel.display_lossy(),
+            CATALOG_KIND,
+        )?;
+        if restored.schema_version != CANONICAL_SCHEMA_VERSION {
+            return Err(CanonicalError::Invalid(format!(
+                "backup generation {generation} uses schema {}; only current schema {CANONICAL_SCHEMA_VERSION} can be restored",
+                restored.schema_version
+            )));
+        }
+        if restored.library_id != self.manifest.library_id {
+            return Err(CanonicalError::Invalid(
+                "backup catalogue belongs to a different library".to_owned(),
+            ));
+        }
+        if restored.generation != generation {
+            return Err(CanonicalError::Invalid(format!(
+                "backup file for generation {generation} declares generation {}",
+                restored.generation
+            )));
+        }
+        // Validate all entity records, paths, references and counters before
+        // creating a transaction. The current generation is replaced only by
+        // the atomic catalogue commit below.
+        Self::load(self.root.clone(), self.manifest.clone(), restored.clone())?;
+        self.commit_writes(Some(restored), Vec::new())?;
+        self.reopen_after()?;
+        Ok(())
+    }
+
     fn ensure_writable(&self) -> Result<(), CanonicalError> {
         Ok(())
     }
@@ -6194,10 +6407,12 @@ mod tests {
     use flux_core::{ArtistId, TrackId};
 
     use super::{
-        AlbumId, CANONICAL_SCHEMA_VERSION, CATALOG_FILE_NAME, CanonicalError,
-        CanonicalImportAlbumRef, CanonicalImportArtistRef, CanonicalImportTrackRequest,
-        CanonicalImportedTrack, CanonicalLibrary, ContentFingerprint, RATINGS_FILE_NAME,
-        ReleaseType, TRANSACTIONS_DIR_NAME, TrackRating, TransactionFailPoint, TransactionFailure,
+        AlbumId, BACKUPS_DIR_NAME, CANONICAL_BACKUP_RETENTION, CANONICAL_SCHEMA_VERSION,
+        CATALOG_BACKUP_FILE_NAME, CATALOG_FILE_NAME, CanonicalError, CanonicalImportAlbumRef,
+        CanonicalImportArtistRef, CanonicalImportTrackRequest, CanonicalImportedTrack,
+        CanonicalLibrary, ContentFingerprint, RATINGS_FILE_NAME, ReleaseType,
+        TRANSACTIONS_DIR_NAME, TrackRating, TransactionFailPoint, TransactionFailure,
+        catalog_backup_file_name,
     };
 
     struct TempDir(PathBuf);
@@ -6317,9 +6532,9 @@ mod tests {
         let cases = [
             (TransactionFailPoint::BeforeJournal, SetupFailed),
             (TransactionFailPoint::AfterTransactionDirectory, SetupFailed),
-            (TransactionFailPoint::AfterBackups, SetupFailed),
             (TransactionFailPoint::BeforeJournalWrite, SetupFailed),
             (TransactionFailPoint::AfterJournal, RolledBack),
+            (TransactionFailPoint::AfterBackups, RolledBack),
             (TransactionFailPoint::BeforeStaging, RolledBack),
             (TransactionFailPoint::DuringCopy, RolledBack),
             (TransactionFailPoint::AfterCopyBeforeVerify, RolledBack),
@@ -6442,7 +6657,6 @@ mod tests {
         for point in [
             TransactionFailPoint::BeforeJournal,
             TransactionFailPoint::AfterTransactionDirectory,
-            TransactionFailPoint::AfterBackups,
             TransactionFailPoint::BeforeJournalWrite,
         ] {
             let (_dir, root, mut library, artist, _album, _track) =
@@ -6494,24 +6708,23 @@ mod tests {
     }
 
     #[test]
-    fn setup_cleanup_preserves_a_partially_published_journal() {
+    fn setup_cleanup_removes_prepublication_journal_and_backups() {
         let (_dir, root, library, _artist, _album, _track) =
-            metadata_fixture("metadata-setup-journal-preserve");
+            metadata_fixture("metadata-setup-journal-remove");
         let txn = root.join(TRANSACTIONS_DIR_NAME).join("txn-partial-journal");
         fs::create_dir(&txn).expect("transaction dir");
         fs::write(txn.join("journal.flux"), br#"{"partial":true}"#).expect("partial journal");
+        fs::write(txn.join("backup-0"), b"backup").expect("backup");
         let result = library.cleanup_incomplete_transaction_setup(
             &txn,
             "txn-partial-journal",
             CanonicalError::Invalid("simulated setup failure".to_owned()),
         );
         assert!(result.to_string().contains("simulated setup failure"));
-        assert!(txn.join("journal.flux").is_file());
         assert!(
-            txn.is_dir(),
-            "any published journal is preserved for recovery"
+            !txn.exists(),
+            "setup failure occurs before staging/publication, so the private directory is discarded"
         );
-        fs::remove_dir_all(&txn).expect("remove test transaction");
     }
 
     #[test]
@@ -7212,6 +7425,142 @@ mod tests {
                 Err(CanonicalError::Invalid(_))
             ));
         }
+    }
+
+    #[test]
+    fn catalogue_backup_retention_is_bounded_and_keeps_latest_generations() {
+        let dir = TempDir::new("backup-retention");
+        let root = dir.path().join("FluxLibrary");
+        let mut library = CanonicalLibrary::create(&root).expect("create");
+        fs::create_dir_all(root.join(BACKUPS_DIR_NAME)).expect("backups dir");
+        fs::write(root.join(BACKUPS_DIR_NAME).join("unrelated.keep"), b"keep").expect("marker");
+        for index in 0..8 {
+            library
+                .create_artist(format!("Artist {index}"), Vec::new())
+                .expect("artist");
+        }
+        let generations = library.catalogue_backup_generations().expect("backups");
+        let expected: Vec<u64> = ((8 - CANONICAL_BACKUP_RETENTION as u64 + 1)..=8).collect();
+        assert_eq!(generations, expected);
+        assert!(root.join(CATALOG_BACKUP_FILE_NAME).is_file());
+        assert!(
+            root.join(BACKUPS_DIR_NAME).join("unrelated.keep").is_file(),
+            "unrelated backup files are never pruned"
+        );
+        assert_eq!(
+            library.prune_catalogue_backups().expect("idempotent prune"),
+            0
+        );
+    }
+
+    #[test]
+    fn backup_pruning_refuses_while_a_transaction_directory_is_active() {
+        let dir = TempDir::new("backup-active-transaction");
+        let root = dir.path().join("FluxLibrary");
+        let mut library = CanonicalLibrary::create(&root).expect("create");
+        for index in 0..8 {
+            library
+                .create_artist(format!("Artist {index}"), Vec::new())
+                .expect("artist");
+        }
+        let before = library.catalogue_backup_generations().expect("backups");
+        let active = root.join(TRANSACTIONS_DIR_NAME).join("txn-active");
+        fs::create_dir_all(&active).expect("active txn");
+        fs::write(active.join("valuable.bin"), b"active").expect("journal payload");
+        let error = library
+            .prune_catalogue_backups()
+            .expect_err("active transaction must block pruning");
+        assert!(
+            matches!(error, CanonicalError::Transaction { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            library.catalogue_backup_generations().expect("backups"),
+            before,
+            "no backup is deleted while a transaction directory exists"
+        );
+        fs::remove_dir_all(&active).expect("remove test transaction");
+    }
+
+    #[test]
+    fn catalogue_backup_restore_is_validated_transactional_and_reversible() {
+        let dir = TempDir::new("backup-restore");
+        let root = dir.path().join("FluxLibrary");
+        let mut library = CanonicalLibrary::create(&root).expect("create");
+        let a = library.create_artist("A", Vec::new()).expect("A");
+        library.create_artist("B", Vec::new()).expect("B");
+        library.create_artist("C", Vec::new()).expect("C");
+        let backup_generations = library.catalogue_backup_generations().expect("backups");
+        assert_eq!(backup_generations, vec![1, 2, 3]);
+        assert_eq!(library.generation(), 4);
+
+        // Generation 2 is the catalogue immediately after A was created.
+        library.restore_catalogue_backup(2).expect("restore A-only");
+        assert_eq!(
+            library.generation(),
+            5,
+            "restore publishes a new generation"
+        );
+        assert_eq!(
+            library
+                .artists()
+                .map(|artist| artist.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A"]
+        );
+        assert_eq!(
+            library.artist(a).map(|artist| artist.name.as_str()),
+            Some("A")
+        );
+        assert!(
+            library
+                .catalogue_backup_generations()
+                .expect("backups")
+                .contains(&4),
+            "the pre-restore catalogue was backed up before publication"
+        );
+
+        // Missing generations and malformed backups fail without changing the
+        // active library.
+        let before = library
+            .artists()
+            .map(|artist| artist.name.clone())
+            .collect::<Vec<_>>();
+        let generation = library.generation();
+        let missing = library
+            .restore_catalogue_backup(999)
+            .expect_err("missing/too-new backup");
+        assert!(matches!(missing, CanonicalError::Invalid(_)), "{missing}");
+        let backup3 = root
+            .join(BACKUPS_DIR_NAME)
+            .join(catalog_backup_file_name(3));
+        let valid_backup = fs::read(&backup3).expect("backup 3");
+        fs::write(&backup3, b"{ not a catalogue").expect("damage backup copy");
+        let malformed = library
+            .restore_catalogue_backup(3)
+            .expect_err("malformed backup must be rejected");
+        assert!(
+            matches!(malformed, CanonicalError::Malformed { .. }),
+            "{malformed}"
+        );
+        assert_eq!(library.generation(), generation);
+        assert_eq!(
+            library
+                .artists()
+                .map(|artist| artist.name.clone())
+                .collect::<Vec<_>>(),
+            before
+        );
+        fs::write(&backup3, valid_backup).expect("restore backup fixture");
+        drop(library);
+        let reopened = CanonicalLibrary::open(&root).expect("reopen after restore");
+        assert_eq!(
+            reopened
+                .artists()
+                .map(|artist| artist.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A"]
+        );
     }
 }
 
@@ -9682,6 +10031,18 @@ impl CanonicalLibrary {
     }
 }
 
+fn catalog_backup_file_name(generation: u64) -> String {
+    format!("catalog-gen-{generation}.flux")
+}
+
+fn parse_catalog_backup_generation(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("catalog-gen-")?.strip_suffix(".flux")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 fn album_cover_rel(album: &CanonicalAlbum) -> Result<Option<RelPath>, CanonicalError> {
     Ok(album
         .cover
@@ -10518,37 +10879,50 @@ mod partial_journal_tests {
     }
 
     #[test]
-    fn partial_journal_artifacts_never_trigger_destructive_cleanup() {
-        // Before temporary journal creation: transaction directory exists, no journal.
-        let (_dir, root, txn_dir) = root_with_transaction("journal-before-temp");
-        fs::write(txn_dir.join("valuable.bin"), b"not staging").expect("valuable");
+    fn pre_journal_artifacts_are_discarded_without_touching_unknown_files() {
+        // A crash before journal publication may leave an empty directory,
+        // copied backups, or an atomic-write temp; none can have modified a
+        // live target. Recovery may discard these known setup artifacts.
+        for (name, artifacts) in [
+            ("journal-before-temp", Vec::new()),
+            (
+                "journal-backups-only",
+                vec![("backup-0", &b"copy of target"[..])],
+            ),
+            (
+                "journal-partial-temp",
+                vec![("journal.flux.tmp", &b"{"[..])],
+            ),
+            (
+                "journal-before-rename",
+                vec![("journal.flux.tmp", valid_journal("txn-partial").as_bytes())],
+            ),
+        ] {
+            let (_dir, root, txn_dir) = root_with_transaction(name);
+            for (file, bytes) in artifacts {
+                fs::write(txn_dir.join(file), bytes).expect("setup artifact");
+            }
+            let reopened = CanonicalLibrary::open(&root)
+                .unwrap_or_else(|err| panic!("{name}: setup remnants blocked open: {err}"));
+            assert!(!txn_dir.exists(), "{name}: setup directory not discarded");
+            drop(reopened);
+            assert!(CanonicalLibrary::open(&root).is_ok());
+        }
+
+        // Unknown content without a journal cannot be proven to be our own
+        // setup artifact, so it is preserved and fails closed.
+        let (_dir, root, txn_dir) = root_with_transaction("journal-unknown-no-journal");
+        fs::write(txn_dir.join("valuable.bin"), b"not a transaction artifact").expect("valuable");
         assert!(CanonicalLibrary::open(&root).is_err());
         assert!(txn_dir.join("valuable.bin").is_file());
         assert!(txn_dir.is_dir());
 
-        // Temporary file exists but is incomplete.
-        let (_dir, root, txn_dir) = root_with_transaction("journal-partial-temp");
-        fs::write(txn_dir.join("journal.flux.tmp"), b"{").expect("temp");
-        assert!(CanonicalLibrary::open(&root).is_err());
-        assert!(txn_dir.join("journal.flux.tmp").is_file());
-        assert!(txn_dir.is_dir());
-
-        // Final journal exists but content is truncated.
+        // A truncated *final* journal is not a normal interrupted write: the
+        // journal is written atomically. Preserve it rather than guessing.
         let (_dir, root, txn_dir) = root_with_transaction("journal-truncated");
         fs::write(txn_dir.join("journal.flux"), b"{\"schema_version\":1").expect("journal");
         assert!(CanonicalLibrary::open(&root).is_err());
         assert!(txn_dir.join("journal.flux").is_file());
-        assert!(txn_dir.is_dir());
-
-        // Complete content synced into the temporary file, before final rename.
-        let (_dir, root, txn_dir) = root_with_transaction("journal-before-rename");
-        fs::write(
-            txn_dir.join("journal.flux.tmp"),
-            valid_journal("txn-partial"),
-        )
-        .expect("temp complete");
-        assert!(CanonicalLibrary::open(&root).is_err());
-        assert!(txn_dir.join("journal.flux.tmp").is_file());
         assert!(txn_dir.is_dir());
 
         // Complete journal after rename, before directory sync: recovery sees a
@@ -10557,6 +10931,45 @@ mod partial_journal_tests {
         fs::write(txn_dir.join("journal.flux"), valid_journal("txn-partial")).expect("journal");
         assert!(CanonicalLibrary::open(&root).is_ok());
         assert!(!txn_dir.exists());
+    }
+
+    #[test]
+    fn prepared_journal_with_missing_backup_rolls_back_without_target_changes() {
+        let dir = TempDir::new("journal-prepared-missing-backup");
+        let root = dir.path().join("FluxLibrary");
+        let mut library = CanonicalLibrary::create(&root).expect("create");
+        let artist = library.create_artist("Before", Vec::new()).expect("artist");
+        let catalog_before = fs::read(root.join(CATALOG_FILE_NAME)).expect("catalog");
+        drop(library);
+        let txn = "txn-prepared-gap";
+        let txn_dir = root.join(TRANSACTIONS_DIR_NAME).join(txn);
+        fs::create_dir_all(&txn_dir).expect("txn");
+        let catalog: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(CATALOG_FILE_NAME)).expect("catalog"))
+                .expect("json");
+        let generation = catalog["generation"].as_u64().expect("generation");
+        // This models a crash after journal publication but before the backup
+        // copy (or a setup failure that leaves the valid prepared journal).
+        fs::write(
+            txn_dir.join("journal.flux"),
+            format!(
+                r#"{{"schema_version":2,"kind":"flux-transaction","transaction_id":"{txn}","operation":"metadata-write","state":"prepared","intended_generation":{},"actions":[{{"target":"artists/artist_000001/artist.flux","existed":true,"backup":"backup-0"}}],"cleanup":[]}}"#,
+                generation + 1
+            ),
+        )
+        .expect("journal");
+        let reopened = CanonicalLibrary::open(&root).expect("prepared setup rolls back");
+        assert_eq!(
+            reopened.artist(artist).map(|a| a.name.as_str()),
+            Some("Before")
+        );
+        assert!(!txn_dir.exists());
+        drop(reopened);
+        assert_eq!(
+            fs::read(root.join(CATALOG_FILE_NAME)).expect("catalog"),
+            catalog_before,
+            "the live catalogue was never changed"
+        );
     }
 
     #[test]
